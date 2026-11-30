@@ -96,7 +96,7 @@ async function iotFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res  = await fetch(`${base}${path}`, { ...init, headers });
   const text = await res.text().catch(() => "");
   const json = text ? JSON.parse(text) : null;
-  if (!res.ok) throw new Error(json?.error ?? `API error ${res.status}`);
+  if (!res.ok) throw new Error(json?.error ?? `Không tải được dữ liệu (mã ${res.status}).`);
   return json as T;
 }
 
@@ -125,11 +125,47 @@ export async function fetchSensorHistory(params: {
 
 // ── Camera API ────────────────────────────────────────────────────────────────
 
-export async function captureNow(deviceId: string): Promise<CameraCapture> {
-  return iotFetch<CameraCapture>(
+export type CameraCommand = {
+  id: string;
+  commandId?: string;
+  cameraId: string;
+  reason: "ON_DEMAND" | "SCHEDULED";
+  status: "PENDING" | "DELIVERED" | "COMPLETED" | "FAILED" | "EXPIRED";
+  expiresAt: string;
+  error: string | null;
+  capture: CameraCapture | null;
+};
+
+/** 201 = finished legacy LAN capture; 202 = queued command the camera fulfils by uploading the frame. */
+export type CaptureNowResult =
+  | { kind: "capture"; capture: CameraCapture }
+  | { kind: "queued"; command: CameraCommand };
+
+export async function captureNow(deviceId: string): Promise<CaptureNowResult> {
+  const payload = await iotFetch<Record<string, unknown>>(
     `/api/v1/camera/capture-now?device_id=${encodeURIComponent(deviceId)}`,
     { method: "POST", body: JSON.stringify({ device_id: deviceId }) }
   );
+  if (typeof payload?.commandId === "string") return { kind: "queued", command: payload as unknown as CameraCommand };
+  return { kind: "capture", capture: payload as unknown as CameraCapture };
+}
+
+export async function getCameraCommand(deviceId: string, commandId: string): Promise<CameraCommand> {
+  return iotFetch<CameraCommand>(
+    `/api/v1/camera/commands/${encodeURIComponent(commandId)}?device_id=${encodeURIComponent(deviceId)}`
+  );
+}
+
+/** Follows a queued capture until it completes, fails or expires. */
+export async function waitForCameraCommand(deviceId: string, commandId: string,
+  options: { intervalMs?: number; timeoutMs?: number; isCancelled?: () => boolean } = {}): Promise<CameraCommand> {
+  const deadline = Date.now() + (options.timeoutMs ?? 150_000);
+  for (;;) {
+    const command = await getCameraCommand(deviceId, commandId);
+    if (["COMPLETED", "FAILED", "EXPIRED"].includes(command.status)) return command;
+    if (options.isCancelled?.() || Date.now() >= deadline) return { ...command, status: "EXPIRED" };
+    await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 2_000));
+  }
 }
 
 export async function fetchCameraHistory(params: {
@@ -151,9 +187,17 @@ export function getSnapshotUrl(deviceId: string): string {
 
 // ── Camera Device Registry ────────────────────────────────────────────────────
 
+/**
+ * Camera as returned by the backend. The camera's LAN address is not sent to farmers: the app only uses
+ * backend URLs (snapshot = latest frame the camera uploaded, stored images), never the camera itself.
+ */
 export type CameraDevice = {
-  /** DEGRADED: heartbeat is fresh but the camera's own frame-grab self-test failed. */
+  /** DEGRADED: fresh heartbeat but the self-test failed, the Wi-Fi link is weak or captures keep failing. */
   status: "ONLINE" | "DEGRADED" | "OFFLINE" | "UNKNOWN";
+  statusReasons?: string[];
+  deliveryMode?: "PUSH" | "PULL";
+  lastFrameAt?: string | null;
+  wifiRssi?: number | null;
   previewAvailable?: boolean;
   cameraReady?: boolean | null;
   lastError?: string | null;
@@ -162,14 +206,9 @@ export type CameraDevice = {
   snapshotUrl: string;
   id:               string;
   device_id:        string;
-  mac_address:      string | null;
-  ip_address:       string;
-  port:             number;
-  protocol:         "http" | "https";
   online:           boolean;
   last_seen:        string | null;
   firmware_version: string | null;
-  ssid:             string | null;
   tree_id:          string | null;
   zone_id:          string | null;
   farm_id:          string | null;
@@ -182,20 +221,38 @@ export async function listCameraDevices(): Promise<{ devices: CameraDevice[] }> 
   return iotFetch<{ devices: CameraDevice[] }>("/api/v1/camera/devices");
 }
 
+/** Stored photo through the current gateway with the user's token; the saved URL may name an old host. */
+export function captureImageSource(imageUrl: string): { uri: string; headers?: Record<string, string> } {
+  const file = /\/api\/v1\/camera\/image\/(cam_\d+\.jpg)$/.exec(imageUrl)?.[1];
+  if (!file) return { uri: imageUrl };
+  const token = getCachedAuthTokens()?.accessToken;
+  return {
+    uri: `${getApiBaseUrl()}/api/v1/camera/image/${file}`,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  };
+}
+
+// ── Auto-capture schedule (same contract as the Web camera page) ──────────────
+export type CameraSchedule = { cron_expression: string; label: string | null; enabled: boolean };
+
+export async function getCameraSchedule(deviceId: string): Promise<{ schedules: CameraSchedule[] }> {
+  return iotFetch<{ schedules: CameraSchedule[] }>(
+    `/api/v1/camera/schedule?device_id=${encodeURIComponent(deviceId)}`
+  );
+}
+
+export async function updateCameraSchedule(deviceId: string,
+  schedules: { cron_expression: string; label: string; enabled: boolean }[]): Promise<{ schedules: CameraSchedule[] }> {
+  return iotFetch<{ schedules: CameraSchedule[] }>("/api/v1/camera/schedule", {
+    method: "PUT",
+    body: JSON.stringify({ device_id: deviceId, schedules }),
+  });
+}
+
 export async function getCameraDevice(deviceId: string): Promise<{ device: CameraDevice }> {
   return iotFetch<{ device: CameraDevice }>(
     `/api/v1/camera/devices/${encodeURIComponent(deviceId)}`
   );
-}
-
-export async function updateCameraConfig(params: {
-  device_id: string;
-  camera_url: string;
-}): Promise<{ device: CameraDevice; camera_url: string }> {
-  return iotFetch<{ device: CameraDevice; camera_url: string }>("/api/v1/camera/config", {
-    method: "POST",
-    body:   JSON.stringify(params),
-  });
 }
 
 export async function pingCamera(deviceId: string): Promise<boolean> {
@@ -212,6 +269,24 @@ export async function pingCamera(deviceId: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Opens or renews the camera's live session (firmware >= 3.1.0): while it is open the camera streams small
+ * frames to the backend and the snapshot endpoint returns the newest one, so refreshing the snapshot quickly
+ * gives a real-time view. Call again before `renewAfterMs`. `supported: false` = older firmware (HTTP 409).
+ */
+export async function startCameraLive(deviceId: string): Promise<{ supported: boolean; renewAfterMs: number }> {
+  const tokens = getCachedAuthTokens();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (tokens?.accessToken) headers["Authorization"] = `Bearer ${tokens.accessToken}`;
+  const res = await fetch(`${getApiBaseUrl()}/api/v1/camera/live/start?device_id=${encodeURIComponent(deviceId)}`,
+    { method: "POST", headers, signal: AbortSignal.timeout(8_000) });
+  if (res.status === 409) return { supported: false, renewAfterMs: 0 };
+  if (!res.ok) throw new Error(`Live view unavailable (${res.status})`);
+  const body = (await res.json().catch(() => null)) as { renewAfterMs?: unknown } | null;
+  const renew = Number(body?.renewAfterMs);
+  return { supported: true, renewAfterMs: Number.isFinite(renew) && renew >= 5_000 ? renew : 15_000 };
 }
 
 export function cameraSnapshotSource(deviceId: string, version: string, tick: number, snapshotPath?: string): { uri: string; headers: Record<string, string> } {
