@@ -1,23 +1,17 @@
 import {
   AlertCircle,
-  Brain,
   Camera,
   CheckCircle2,
-  CheckCircle,
   Clock,
-  Leaf,
   Loader2,
   RefreshCw,
   Settings,
-  ShieldAlert,
   X,
-  XCircle,
 } from "lucide-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useFocusEffect } from "expo-router";
+import { type Href, useFocusEffect, useRouter } from "expo-router";
 import {
   ActivityIndicator,
-  FlatList,
   Image,
   Modal,
   Pressable,
@@ -32,33 +26,27 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { DurianScreenHeader } from "@/src/components/DurianScreenHeader";
 import { durianTheme } from "@/src/theme/durianTheme";
 import {
+  captureImageSource,
   captureNow,
   fetchCameraHistory,
-  getCameraDevice,
+  getCameraSchedule,
   listCameraDevices,
+  updateCameraSchedule,
   cameraSnapshotSource,
-  pingCamera,
-  updateCameraConfig,
+  startCameraLive,
+  waitForCameraCommand,
   type CameraCapture,
   type CameraDevice,
 } from "@/src/lib/iotApi";
+import { CAMERA_TONE_COLORS, cameraStatusView } from "./cameraStatus";
+import { MAX_SCHEDULE_SLOTS, cronToTime, isDaylight, normalizeTime, schedulePayload, slotTimes } from "./schedule";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
 const PREVIEW_POLL = 8_000;
-
-const DISEASE_NAMES: Record<string, string> = {
-  ALGAL_LEAF_SPOT:     "Đốm rong tảo",
-  ALLOCARIDARA_ATTACK: "Sâu Allocaridara",
-  HEALTHY_LEAF:        "Lá khỏe mạnh",
-  LEAF_BLIGHT:         "Cháy lá",
-  PHOMOPSIS_LEAF_SPOT: "Đốm lá Phomopsis",
-};
-
-function getDiseaseName(code: string | null, viName?: string | null) {
-  if (!code) return "—";
-  return viName || DISEASE_NAMES[code] || code;
-}
+// Live view: the camera streams while the session is renewed; the newest frame is fetched this often.
+const LIVE_FRAME_POLL = 350;
+const LIVE_LOAD_TIMEOUT = 5_000;  // a frame request that never settles must not freeze the live view
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleString("vi-VN", {
@@ -68,297 +56,185 @@ function formatTime(iso: string) {
 
 // ── Sub-components ────────────────────────────────────────────────────────────
 
-function DiseaseBadge({ capture }: { capture: CameraCapture }) {
-  const { ai_status, disease_detected, confidence_score, diagnosis_result } = capture;
-  if (!ai_status) return null;
-
-  const diag = diagnosis_result as Record<string, unknown> | null;
-  const viName = typeof diag?.vietnameseName === "string" ? diag.vietnameseName : null;
-  const name   = getDiseaseName(disease_detected, viName);
-  const pct    = confidence_score != null ? Math.round(confidence_score * 100) : null;
-  const isHealthy = disease_detected === "HEALTHY_LEAF";
-
-  if (ai_status === "PROCESSING") {
-    return (
-      <View style={[styles.badge, { backgroundColor: "#f59e0b" }]}>
-        <Text style={styles.badgeText}>Đang phân tích...</Text>
-      </View>
-    );
-  }
-  if (ai_status === "FAILED") {
-    return (
-      <View style={[styles.badge, { backgroundColor: "#6b7280" }]}>
-        <Text style={styles.badgeText}>Lỗi AI</Text>
-      </View>
-    );
-  }
-  if (ai_status === "COMPLETED" && disease_detected) {
-    return (
-      <View style={[styles.badge, { backgroundColor: isHealthy ? "#16a34a" : "#dc2626" }]}>
-        <Text style={styles.badgeText} numberOfLines={1}>
-          {name}{pct != null ? ` · ${pct}%` : ""}
-        </Text>
-      </View>
-    );
-  }
-  return null;
-}
-
-function DiagnosisModal({
-  capture,
-  onClose,
-}: {
-  capture: CameraCapture | null;
-  onClose: () => void;
-}) {
+function PhotoModal({ capture, onClose }: { capture: CameraCapture | null; onClose: () => void }) {
   if (!capture) return null;
-
-  const diag     = capture.diagnosis_result as Record<string, unknown> | null;
-  const viName   = typeof diag?.vietnameseName === "string" ? diag.vietnameseName : null;
-  const summary  = typeof diag?.diseaseSummary === "string" ? diag.diseaseSummary : null;
-  const symptoms = Array.isArray(diag?.symptoms) ? diag.symptoms as string[] : [];
-  const actions  = Array.isArray(diag?.immediateActions) ? diag.immediateActions as string[] : [];
-  const name     = getDiseaseName(capture.disease_detected, viName);
-  const isHealthy = capture.disease_detected === "HEALTHY_LEAF";
-  const pct      = capture.confidence_score != null ? Math.round(capture.confidence_score * 100) : null;
-  const riskLevel = typeof diag?.riskLevel === "string" ? diag.riskLevel : null;
-
-  const riskColor = riskLevel === "CRITICAL" ? "#dc2626"
-    : riskLevel === "HIGH"    ? "#ea580c"
-    : riskLevel === "MEDIUM"  ? "#d97706"
-    : "#16a34a";
-
   return (
     <Modal visible animationType="slide" onRequestClose={onClose} transparent>
       <View style={styles.modalOverlay}>
         <View style={styles.modalSheet}>
-          {/* Header */}
           <View style={styles.modalHeader}>
             <Text style={styles.modalTitle}>{formatTime(capture.captured_at)}</Text>
-            <Pressable onPress={onClose} hitSlop={8}>
+            <Pressable onPress={onClose} hitSlop={8} accessibilityLabel="Đóng ảnh">
               <X color={durianTheme.colors.muted} size={20} />
             </Pressable>
           </View>
-
-          <ScrollView showsVerticalScrollIndicator={false}>
-            {/* Image */}
-            <Image
-              source={{ uri: capture.image_url }}
-              style={styles.modalImage}
-              resizeMode="cover"
-            />
-
-            {/* AI Result */}
-            {capture.ai_status === "COMPLETED" && (
-              <View style={styles.diagnosisCard}>
-                <View style={[styles.diagnosisHeader, { borderLeftColor: isHealthy ? "#16a34a" : riskColor }]}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    {isHealthy
-                      ? <Leaf color="#16a34a" size={18} />
-                      : <ShieldAlert color={riskColor} size={18} />
-                    }
-                    <Text style={[styles.diseaseName, { color: isHealthy ? "#15803d" : "#1a1a1a" }]}>
-                      {name}
-                    </Text>
-                  </View>
-                  {pct != null && (
-                    <View>
-                      <View style={[styles.confBar, { backgroundColor: "#e5e7eb" }]}>
-                        <View style={[styles.confFill, { width: `${pct}%`, backgroundColor: isHealthy ? "#16a34a" : riskColor }]} />
-                      </View>
-                      <Text style={styles.confText}>Độ tin cậy: {pct}%</Text>
-                    </View>
-                  )}
-                  {riskLevel && (
-                    <View style={[styles.riskPill, { backgroundColor: riskColor + "22", borderColor: riskColor }]}>
-                      <Text style={[styles.riskText, { color: riskColor }]}>Rủi ro: {riskLevel}</Text>
-                    </View>
-                  )}
-                </View>
-
-                {summary && <Text style={styles.summary}>{summary}</Text>}
-
-                {symptoms.length > 0 && (
-                  <View style={styles.section}>
-                    <Text style={styles.sectionTitle}>Triệu chứng nhận biết</Text>
-                    {symptoms.slice(0, 4).map((s, i) => (
-                      <Text key={i} style={styles.bulletItem}>• {s}</Text>
-                    ))}
-                  </View>
-                )}
-
-                {actions.length > 0 && !isHealthy && (
-                  <View style={[styles.section, styles.actionBox]}>
-                    <Text style={[styles.sectionTitle, { color: "#dc2626" }]}>Hành động ngay</Text>
-                    {actions.slice(0, 3).map((a, i) => (
-                      <Text key={i} style={[styles.bulletItem, { color: "#7f1d1d" }]}>→ {a}</Text>
-                    ))}
-                  </View>
-                )}
-              </View>
-            )}
-
-            {capture.ai_status === "PROCESSING" && (
-              <View style={styles.aiPending}>
-                <ActivityIndicator color={durianTheme.colors.warning} />
-                <Text style={styles.aiPendingText}>AI đang phân tích ảnh...</Text>
-              </View>
-            )}
-
-            {capture.ai_status === "FAILED" && (
-              <View style={styles.aiPending}>
-                <AlertCircle color={durianTheme.colors.muted} size={18} />
-                <Text style={styles.aiPendingText}>AI không phân tích được ảnh này.</Text>
-              </View>
-            )}
-          </ScrollView>
+          <Image source={captureImageSource(capture.image_url)} style={styles.modalImage} resizeMode="contain" />
         </View>
       </View>
     </Modal>
   );
 }
 
-function CameraConfigModal({
-  deviceId,
-  visible,
-  onClose,
-  onSaved,
-}: {
-  deviceId: string;
-  visible: boolean;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [url, setUrl]           = useState("");
+// Auto-capture schedule (no AI diagnosis on mobile): preset or farmer-chosen daily times ("HH:MM").
+function ScheduleCard({ deviceId }: { deviceId: string }) {
+  const [enabled, setEnabled]   = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [extraTimes, setExtraTimes] = useState<string[]>([]);
+  const [newTime, setNewTime]   = useState("");
+  const [loading, setLoading]   = useState(true);
   const [saving, setSaving]     = useState(false);
-  const [pinging, setPinging]   = useState(false);
-  const [pingResult, setPingResult] = useState<"ok" | "fail" | null>(null);
-  const [saveError, setSaveError]   = useState<string | null>(null);
-  const [saved, setSaved]           = useState(false);
+  const [saved, setSaved]       = useState(false);
+  // Saving replaces the whole schedule, so it stays blocked until the current one has been read.
+  const [loaded, setLoaded]     = useState(false);
+  const [error, setError]       = useState<string | null>(null);
 
-  function reset() {
-    setUrl("");
-    setSaving(false);
-    setPinging(false);
-    setPingResult(null);
-    setSaveError(null);
-    setSaved(false);
-  }
-
-  async function handlePing() {
-    setPinging(true);
-    setPingResult(null);
-    const ok = await pingCamera(deviceId);
-    setPingResult(ok ? "ok" : "fail");
-    setPinging(false);
-  }
-
-  async function handleSave() {
-    if (!url.trim()) {
-      setSaveError("Vui lòng nhập URL camera.");
-      return;
-    }
-    setSaving(true);
-    setSaveError(null);
+  const load = useCallback(async () => {
+    if (!deviceId) return;
+    setLoading(true);
     try {
-      await updateCameraConfig({ device_id: deviceId, camera_url: url.trim() });
+      const res = await getCameraSchedule(deviceId);
+      const active = res.schedules.filter(s => s.enabled).map(s => cronToTime(s.cron_expression))
+        .filter((time): time is string => time !== null);
+      setExtraTimes(active);
+      setSelected(new Set(active));
+      setEnabled(active.length > 0);
+      setLoaded(true);
+      setError(null);
+    } catch {
+      setError("Không tải được lịch chụp.");
+    } finally {
+      setLoading(false);
+    }
+  }, [deviceId]);
+  useEffect(() => { void load(); }, [load]);
+
+  const toggleEnabled = () => {
+    const next = !enabled;
+    setEnabled(next);
+    // First time on with nothing picked: morning, noon and afternoon, like the Web page.
+    if (next && selected.size === 0) setSelected(new Set(["06:00", "12:00", "16:00"]));
+  };
+  const toggleSlot = (time: string) => setSelected(prev => {
+    const next = new Set(prev);
+    if (next.has(time)) next.delete(time); else next.add(time);
+    return next;
+  });
+  const addTime = () => {
+    const time = normalizeTime(newTime);
+    if (!time) { setError("Nhập giờ dạng HH:MM, ví dụ 07:30."); return; }
+    if (!selected.has(time) && selected.size >= MAX_SCHEDULE_SLOTS) { setError(`Tối đa ${MAX_SCHEDULE_SLOTS} lần chụp mỗi ngày.`); return; }
+    setError(null);
+    setExtraTimes(prev => [...new Set([...prev, time])]);
+    setSelected(prev => new Set([...prev, time]));
+    setNewTime("");
+  };
+
+  const save = async () => {
+    if (!loaded) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const payload = enabled ? schedulePayload(selected) : [];
+      await updateCameraSchedule(deviceId, payload);
       setSaved(true);
-      onSaved();
-      setTimeout(() => { reset(); onClose(); }, 1200);
+      setTimeout(() => setSaved(false), 3_000);
+      void load();
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Cập nhật thất bại.");
+      setError(err instanceof Error ? err.message : "Lưu lịch thất bại.");
     } finally {
       setSaving(false);
     }
-  }
+  };
 
+  const chosen = [...selected].sort();
+  const allTimes = slotTimes(extraTimes);
   return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      onRequestClose={() => { reset(); onClose(); }}
-      transparent
-    >
-      <View style={styles.modalOverlay}>
-        <View style={styles.modalSheet}>
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Cấu hình Camera</Text>
-            <Pressable onPress={() => { reset(); onClose(); }} hitSlop={8}>
-              <X color={durianTheme.colors.muted} size={20} />
-            </Pressable>
-          </View>
-
-          <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: 20, gap: 14 }}>
-            <Text style={styles.configLabel}>
-              Nhập URL mới của ESP32-CAM khi đổi mạng Wi-Fi.{"\n"}
-              Ví dụ: <Text style={{ fontFamily: "monospace", color: durianTheme.colors.moss }}>http://camera.local</Text>
-            </Text>
-
-            <View style={styles.configInputRow}>
-              <TextInput
-                value={url}
-                onChangeText={(t) => { setUrl(t); setPingResult(null); setSaveError(null); }}
-                placeholder="http://camera.local"
-                placeholderTextColor={durianTheme.colors.mist}
-                style={styles.configInput}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-              />
-            </View>
-
-            <Pressable
-              onPress={handlePing}
-              disabled={pinging || !url.trim()}
-              style={[styles.pingBtn, (!url.trim() || pinging) && styles.disabled]}
-            >
-              {pinging
-                ? <><Loader2 color={durianTheme.colors.moss} size={14} /><Text style={styles.pingBtnText}>Đang kiểm tra...</Text></>
-                : <Text style={styles.pingBtnText}>Kiểm tra kết nối</Text>
-              }
-            </Pressable>
-
-            {pingResult === "ok" && (
-              <View style={styles.pingOk}>
-                <CheckCircle color="#16a34a" size={14} />
-                <Text style={{ color: "#15803d", fontSize: 12, fontWeight: "700" }}>Camera phản hồi — kết nối tốt!</Text>
-              </View>
-            )}
-            {pingResult === "fail" && (
-              <View style={styles.pingFail}>
-                <XCircle color="#dc2626" size={14} />
-                <Text style={{ color: "#991b1b", fontSize: 12, fontWeight: "700" }}>Không phản hồi — kiểm tra URL hoặc mạng.</Text>
-              </View>
-            )}
-
-            {saveError != null && (
-              <View style={styles.pingFail}>
-                <AlertCircle color="#dc2626" size={14} />
-                <Text style={{ color: "#991b1b", fontSize: 12 }}>{saveError}</Text>
-              </View>
-            )}
-
-            {saved && (
-              <View style={styles.pingOk}>
-                <CheckCircle color="#16a34a" size={14} />
-                <Text style={{ color: "#15803d", fontSize: 12, fontWeight: "700" }}>Đã lưu! Camera sẽ dùng IP mới ngay lập tức.</Text>
-              </View>
-            )}
-
-            <Pressable
-              onPress={handleSave}
-              disabled={saving || !url.trim()}
-              style={[styles.saveBtn, (saving || !url.trim()) && styles.disabled]}
-            >
-              {saving
-                ? <><Loader2 color="#fff" size={14} /><Text style={styles.saveBtnText}>Đang lưu...</Text></>
-                : <Text style={styles.saveBtnText}>Lưu cấu hình</Text>
-              }
-            </Pressable>
-          </ScrollView>
+    <View style={styles.previewCard}>
+      <View style={styles.scheduleHeader}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+          <Clock color={durianTheme.colors.moss} size={18} />
+          <Text style={styles.historyTitle}>Lịch chụp tự động</Text>
         </View>
+        <Pressable
+          accessibilityRole="switch"
+          accessibilityState={{ checked: enabled }}
+          accessibilityLabel="Bật lịch chụp tự động"
+          disabled={loading || !loaded}
+          onPress={toggleEnabled}
+          style={[styles.switchTrack, enabled && styles.switchTrackOn]}
+        >
+          <View style={[styles.switchThumb, enabled && styles.switchThumbOn]} />
+        </Pressable>
       </View>
-    </Modal>
+      {loading ? <ActivityIndicator color={durianTheme.colors.moss} /> : !loaded ? (
+        <Pressable onPress={() => void load()} accessibilityRole="button" style={styles.errorBanner}>
+          <AlertCircle color="#dc2626" size={14} />
+          <Text style={styles.errorText}>{error ?? "Không tải được lịch chụp."} Bấm để thử lại.</Text>
+        </Pressable>
+      ) : (
+        <>
+          <Text style={styles.scheduleHint}>
+            {enabled ? "Chọn giờ camera tự chụp mỗi ngày, hoặc thêm giờ riêng:" : "Đang tắt — camera chỉ chụp khi bạn bấm “Chụp hình ngay”."}
+          </Text>
+          {enabled && (
+            <View style={styles.slotGrid}>
+              {allTimes.map(time => {
+                const active = selected.has(time);
+                return (
+                  <Pressable key={time} onPress={() => toggleSlot(time)}
+                    accessibilityRole="checkbox" accessibilityState={{ checked: active }}
+                    style={[styles.slot, active && styles.slotActive]}>
+                    <Text style={[styles.slotText, active && styles.slotTextActive]}>{time}</Text>
+                    {!isDaylight(time) ? <Text style={[styles.slotNote, active && styles.slotTextActive]}>thiếu sáng</Text> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+          {enabled && (
+            <View style={styles.addTimeRow}>
+              <TextInput
+                accessibilityLabel="Thêm giờ chụp"
+                value={newTime}
+                onChangeText={setNewTime}
+                placeholder="Thêm giờ, ví dụ 07:30"
+                placeholderTextColor={durianTheme.colors.muted}
+                keyboardType="numbers-and-punctuation"
+                maxLength={5}
+                onSubmitEditing={addTime}
+                style={styles.addTimeInput}
+              />
+              <Pressable onPress={addTime} disabled={!newTime.trim()} accessibilityRole="button"
+                style={[styles.addTimeBtn, !newTime.trim() && styles.disabled]}>
+                <Text style={styles.addTimeBtnText}>Thêm giờ</Text>
+              </Pressable>
+            </View>
+          )}
+          {enabled && selected.size === 0 && <Text style={styles.errorText}>Chọn ít nhất một khung giờ.</Text>}
+          <Pressable
+            onPress={save}
+            disabled={saving || !deviceId || (enabled && selected.size === 0)}
+            style={({ pressed }) => [styles.captureBtn, pressed && styles.pressed,
+              (saving || (enabled && selected.size === 0)) && styles.disabled]}
+          >
+            {saving
+              ? <><Loader2 color="#fff" size={16} /><Text style={styles.captureBtnText}>Đang lưu...</Text></>
+              : saved
+                ? <><CheckCircle2 color="#fff" size={16} /><Text style={styles.captureBtnText}>Đã lưu lịch</Text></>
+                : <Text style={styles.captureBtnText}>Lưu lịch chụp</Text>}
+          </Pressable>
+          {enabled && chosen.length > 0 && (
+            <Text style={styles.scheduleHint}>Tự chụp lúc {chosen.join(" · ")} hằng ngày.</Text>
+          )}
+          {error && (
+            <View style={styles.errorBanner}>
+              <AlertCircle color="#dc2626" size={14} />
+              <Text style={styles.errorText}>{error}</Text>
+            </View>
+          )}
+        </>
+      )}
+    </View>
   );
 }
 
@@ -369,8 +245,13 @@ export function CameraMonitorScreen() {
   const [devices, setDevices] = useState<CameraDevice[]>([]);
   const [registryError, setRegistryError] = useState<string | null>(null);
   const requestGeneration = useRef(0);
-  const [previewKey, setPreviewKey] = useState(Date.now());
+  // Two image slots: the next frame loads hidden and replaces the visible one only once it has loaded,
+  // so fast refreshes never flash an empty box.
+  const [slots, setSlots] = useState<{ a: number; b: number; front: "a" | "b" }>({ a: Date.now(), b: 0, front: "a" });
+  const loadingSince = useRef<number | null>(null);
   const [snapshotError, setSnapshotError] = useState(false);
+  const [liveOn, setLiveOn] = useState(false);
+  const [liveFrameAt, setLiveFrameAt] = useState<number | null>(null);
 
   // Device status from camera registry (online/offline indicator)
   const [deviceInfo, setDeviceInfo] = useState<CameraDevice | null>(null);
@@ -393,16 +274,14 @@ export function CameraMonitorScreen() {
     return () => { active = false; clearInterval(timer); };
   }, []));
   useEffect(() => { setDeviceInfo(devices.find(row => row.device_id === deviceId) ?? null); }, [deviceId, devices]);
+  const statusView = cameraStatusView(deviceInfo);
 
-  const [configVisible, setConfigVisible] = useState(false);
+  const router = useRouter();
 
-  const [captureStep, setCaptureStep]     = useState<"idle" | "capturing" | "analyzing">("idle");
-  const [captureResult, setCaptureResult] = useState<CameraCapture | null>(null);
+  const [captureStep, setCaptureStep]     = useState<"idle" | "capturing">("idle");
   const [captureError, setCaptureError]   = useState<string | null>(null);
-  const stepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useFocusEffect(useCallback(() => {
     setCaptureStep("idle");
-    return () => { if (stepTimerRef.current) clearTimeout(stepTimerRef.current); };
   }, [deviceId]));
 
   const [history, setHistory]       = useState<CameraCapture[]>([]);
@@ -411,14 +290,59 @@ export function CameraMonitorScreen() {
 
   const endpointVersion = deviceInfo?.endpointVersion ?? "";
 
-  // Poll snapshots only while the screen is focused.
+  // Load the next frame into the hidden slot (skipped while one is still loading).
+  const nextFrame = useCallback(() => {
+    const started = loadingSince.current;
+    if (started !== null && Date.now() - started < LIVE_LOAD_TIMEOUT) return;
+    loadingSince.current = Date.now();
+    setSlots(s => s.front === "a" ? { ...s, b: Date.now() } : { ...s, a: Date.now() });
+  }, []);
+  const onSlotLoad = (slot: "a" | "b") => {
+    loadingSince.current = null;
+    setSnapshotError(false);
+    setLiveFrameAt(Date.now());
+    setSlots(s => s.front === slot ? s : { ...s, front: slot });
+  };
+  const onSlotError = (slot: "a" | "b") => {
+    loadingSince.current = null;
+    // A failed refresh keeps the last good frame; only an empty box shows the error.
+    if (slot === slots.front) setSnapshotError(true);
+  };
+
+  // Live session (firmware >= 3.1.0): renewed while this screen is focused, so the camera stops streaming
+  // shortly after the user leaves. Older firmware keeps the 8 s refresh.
+  const liveCapable = deviceInfo?.deliveryMode === "PUSH" && (deviceInfo?.capabilities ?? []).includes("live")
+    && statusView.canPreview && captureStep === "idle";
+  useFocusEffect(useCallback(() => {
+    if (!liveCapable || !deviceId) { setLiveOn(false); return; }
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const renew = async () => {
+      try {
+        const live = await startCameraLive(deviceId);
+        if (!active) return;
+        setLiveOn(live.supported);
+        if (live.supported) timer = setTimeout(() => void renew(), live.renewAfterMs);
+      } catch {
+        if (!active) return;
+        setLiveOn(false);
+        timer = setTimeout(() => void renew(), 10_000);
+      }
+    };
+    void renew();
+    return () => { active = false; if (timer) clearTimeout(timer); setLiveOn(false); };
+  }, [liveCapable, deviceId]));
+
+  // Poll snapshots only while the screen is focused: fast during a live session, every 8 s otherwise.
   useFocusEffect(useCallback(() => {
     setSnapshotError(false);
     requestGeneration.current += 1;
-    setPreviewKey(Date.now());
-    const id = setInterval(() => setPreviewKey(Date.now()), PREVIEW_POLL);
-    return () => { requestGeneration.current += 1; clearInterval(id); };
-  }, [deviceId, endpointVersion]));
+    loadingSince.current = null;
+    nextFrame();
+    const timer = setInterval(nextFrame, liveOn ? LIVE_FRAME_POLL : PREVIEW_POLL);
+    return () => { requestGeneration.current += 1; clearInterval(timer); };
+  }, [deviceId, endpointVersion, liveOn, nextFrame]));
+  const liveFresh = liveOn && liveFrameAt !== null && Date.now() - liveFrameAt < 5_000;
 
   const loadHistory = useCallback(async () => {
     const generation = requestGeneration.current;
@@ -437,19 +361,30 @@ export function CameraMonitorScreen() {
   const handleCapture = async () => {
     const generation = requestGeneration.current;
     setCaptureStep("capturing");
-    setCaptureResult(null);
     setCaptureError(null);
-    stepTimerRef.current = setTimeout(() => setCaptureStep("analyzing"), 2_000);
     try {
-      const cap = await captureNow(deviceId);
-      if (generation !== requestGeneration.current) return;
-      setCaptureResult(cap);
+      const result = await captureNow(deviceId);
+      let cap = result.kind === "capture" ? result.capture : null;
+      if (result.kind === "queued") {
+        // The camera picks the command up within ~5 s and uploads the photo; follow it until it arrives.
+        const command = await waitForCameraCommand(deviceId, result.command.id,
+          { isCancelled: () => generation !== requestGeneration.current });
+        if (generation !== requestGeneration.current) return;
+        if (command.status !== "COMPLETED" || !command.capture) {
+          setCaptureError(command.status === "FAILED"
+            ? `Camera không chụp được ảnh (${command.error ?? "lỗi không rõ"}).`
+            : "Camera chưa gửi ảnh trong thời gian chờ (Wi-Fi yếu hoặc camera bận). Thử lại sau.");
+          return;
+        }
+        cap = command.capture;
+        nextFrame();
+      }
+      if (generation !== requestGeneration.current || !cap) return;
       setEnlarged(cap);
       void loadHistory();
     } catch (err) {
       setCaptureError(err instanceof Error ? err.message : "Chụp hình thất bại.");
     } finally {
-      if (stepTimerRef.current) clearTimeout(stepTimerRef.current);
       setCaptureStep("idle");
     }
   };
@@ -460,10 +395,10 @@ export function CameraMonitorScreen() {
     <SafeAreaView style={styles.safeArea} edges={["top"]}>
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
         <DurianScreenHeader
-          eyebrow="ESP32-CAM · AI VISION"
+          eyebrow="ESP32-CAM"
           icon={Camera}
-          title="Camera & Chẩn đoán bệnh"
-          subtitle="Chụp ảnh lá, nhận kết quả AI ngay lập tức."
+          title="Camera IoT"
+          subtitle="Xem camera trực tiếp và đặt lịch chụp tự động."
         />
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -476,54 +411,69 @@ export function CameraMonitorScreen() {
         {/* Snapshot preview */}
         <View style={styles.previewCard}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
-            <Text style={styles.cardLabel}>Ảnh camera định kỳ · {deviceId || "Chưa có camera"}</Text>
+            <Text style={styles.cardLabel}>
+              {liveFresh ? "Camera trực tiếp" : "Ảnh camera định kỳ"} · {deviceId || "Chưa có camera"}
+            </Text>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              {liveFresh && (
+                <View style={styles.liveBadge}>
+                  <View style={styles.liveDot} />
+                  <Text style={styles.liveText}>Trực tiếp</Text>
+                </View>
+              )}
               {deviceInfo != null && (
                 <View style={{
                   flexDirection: "row", alignItems: "center", gap: 5,
                   paddingHorizontal: 8, paddingVertical: 3, borderRadius: 99,
-                  backgroundColor: deviceInfo.online ? "#dcfce7" : "#fee2e2",
+                  backgroundColor: CAMERA_TONE_COLORS[statusView.tone].bg,
                 }}>
                   <View style={{
                     width: 6, height: 6, borderRadius: 3,
-                    backgroundColor: deviceInfo.online ? "#22c55e" : "#ef4444",
+                    backgroundColor: CAMERA_TONE_COLORS[statusView.tone].dot,
                   }} />
-                  <Text style={{ fontSize: 10, fontWeight: "700", color: deviceInfo.online ? "#15803d" : "#dc2626" }}>
-                    {deviceInfo.online ? "Online" : "Offline"}
+                  <Text style={{ fontSize: 10, fontWeight: "700", color: CAMERA_TONE_COLORS[statusView.tone].text }}>
+                    {statusView.label}
                   </Text>
                 </View>
               )}
-              <Pressable onPress={() => setConfigVisible(true)} hitSlop={8} style={styles.gearBtn}>
+              <Pressable onPress={() => router.push("/device-setup" as Href)} hitSlop={8} style={styles.gearBtn}
+                accessibilityLabel="Hướng dẫn kết nối thiết bị">
                 <Settings color={durianTheme.colors.muted} size={16} />
               </Pressable>
             </View>
           </View>
           <View style={styles.previewBox}>
-            {!deviceInfo || deviceInfo.status !== "ONLINE" ? <Text style={styles.previewErrorText}>
-              {deviceInfo ? `Trạng thái đăng ký: ${deviceInfo.status}` : "Chưa có camera được cấp quyền."}
+            {!statusView.canPreview ? <Text style={styles.previewErrorText}>
+              {`Camera ${statusView.label.toLowerCase()}. ${statusView.message ?? ""}`}
+              {deviceInfo?.lastSeenAt ? `\nTín hiệu cuối: ${new Date(deviceInfo.lastSeenAt).toLocaleString("vi-VN")}` : ""}
             </Text> : null}
             {isCapturing && (
               <View style={styles.captureOverlay}>
                 <ActivityIndicator color={durianTheme.colors.durianYellow} size="large" />
                 <Text style={styles.captureLabel}>
-                  {captureStep === "capturing" ? "Đang chụp ảnh..." : "Đang phân tích AI..."}
+                  Đang chụp ảnh...
                 </Text>
               </View>
             )}
-            {!isCapturing && deviceId && deviceInfo?.status === "ONLINE" && (
-              <Image
-                key={`${deviceId}:${endpointVersion}:${previewKey}`}
-                source={cameraSnapshotSource(deviceId, endpointVersion, previewKey, deviceInfo?.snapshotUrl)}
-                style={styles.previewImg}
-                resizeMode="cover"
-                onError={() => setSnapshotError(true)}
-                onLoad={() => setSnapshotError(false)}
-              />
-            )}
+            {!isCapturing && deviceId && statusView.canPreview && (["a", "b"] as const).map(slot => {
+              const previewKey = slots[slot];
+              if (!previewKey) return null;
+              return (
+                <Image
+                  key={`${slot}:${deviceId}:${endpointVersion}:${previewKey}`}
+                  source={cameraSnapshotSource(deviceId, endpointVersion, previewKey, deviceInfo?.snapshotUrl)}
+                  style={[styles.previewImg, styles.previewSlot, { opacity: slots.front === slot ? 1 : 0 }]}
+                  resizeMode="cover"
+                  fadeDuration={0}
+                  onError={() => onSlotError(slot)}
+                  onLoad={() => onSlotLoad(slot)}
+                />
+              );
+            })}
             {snapshotError && !isCapturing && (
               <View style={styles.previewError}>
                 <Camera color={durianTheme.colors.mist} size={36} />
-                <Text style={styles.previewErrorText}>Không kết nối được ESP32-CAM</Text>
+                <Text style={styles.previewErrorText}>Chưa có ảnh mới từ camera. Bấm “Chụp hình ngay” hoặc chờ lịch chụp.</Text>
               </View>
             )}
           </View>
@@ -531,39 +481,14 @@ export function CameraMonitorScreen() {
           {/* Capture button */}
           <Pressable
             onPress={handleCapture}
-            disabled={isCapturing || !deviceId || deviceInfo?.status !== "ONLINE"}
+            disabled={isCapturing || !deviceId || !statusView.canCapture}
             style={({ pressed }) => [styles.captureBtn, pressed && styles.pressed, isCapturing && styles.disabled]}
           >
             {isCapturing
-              ? <><Loader2 color="#fff" size={16} /><Text style={styles.captureBtnText}>Đang xử lý...</Text></>
+              ? <><Loader2 color="#fff" size={16} /><Text style={styles.captureBtnText}>Đang chụp...</Text></>
               : <><Camera color="#fff" size={16} /><Text style={styles.captureBtnText}>Chụp hình ngay</Text></>
             }
           </Pressable>
-
-          {/* Capture result banner */}
-          {captureResult && captureStep === "idle" && (() => {
-            const { ai_status, disease_detected, confidence_score, diagnosis_result } = captureResult;
-            const diag = diagnosis_result as Record<string, unknown> | null;
-            const viName = typeof diag?.vietnameseName === "string" ? diag.vietnameseName : null;
-            const isHealthy = disease_detected === "HEALTHY_LEAF";
-            const name = getDiseaseName(disease_detected, viName);
-            const pct  = confidence_score != null ? Math.round(confidence_score * 100) : null;
-            return (
-              <Pressable onPress={() => setEnlarged(captureResult)} style={[styles.resultBanner, { backgroundColor: isHealthy ? "#f0fdf4" : "#fef2f2" }]}>
-                {isHealthy
-                  ? <CheckCircle2 color="#16a34a" size={14} />
-                  : <AlertCircle color="#dc2626" size={14} />
-                }
-                <Text style={[styles.resultText, { color: isHealthy ? "#15803d" : "#991b1b", flex: 1 }]}>
-                  {ai_status === "COMPLETED"
-                    ? (isHealthy ? "Lá khỏe mạnh" : `Phát hiện: ${name}${pct != null ? ` (${pct}%)` : ""}`)
-                    : "Đã lưu ảnh — đang chờ AI phân tích"
-                  }
-                </Text>
-                <Text style={[styles.resultText, { color: durianTheme.colors.moss }]}>Chi tiết →</Text>
-              </Pressable>
-            );
-          })()}
 
           {captureError && (
             <View style={styles.errorBanner}>
@@ -572,6 +497,8 @@ export function CameraMonitorScreen() {
             </View>
           )}
         </View>
+
+        {deviceId ? <ScheduleCard key={deviceId} deviceId={deviceId} /> : null}
 
         {/* History gallery */}
         <View style={styles.historySection}>
@@ -597,8 +524,7 @@ export function CameraMonitorScreen() {
                   style={styles.thumb}
                   onPress={() => setEnlarged(cap)}
                 >
-                  <Image source={{ uri: cap.image_url }} style={styles.thumbImg} resizeMode="cover" />
-                  <DiseaseBadge capture={cap} />
+                  <Image source={captureImageSource(cap.image_url)} style={styles.thumbImg} resizeMode="cover" />
                   <Text style={styles.thumbTime} numberOfLines={1}>{formatTime(cap.captured_at)}</Text>
                 </Pressable>
               ))}
@@ -607,17 +533,8 @@ export function CameraMonitorScreen() {
         </View>
       </ScrollView>
 
-      <DiagnosisModal capture={enlarged} onClose={() => setEnlarged(null)} />
+      <PhotoModal capture={enlarged} onClose={() => setEnlarged(null)} />
 
-      <CameraConfigModal
-        deviceId={deviceId}
-        visible={configVisible}
-        onClose={() => setConfigVisible(false)}
-        onSaved={() => {
-          setPreviewKey(Date.now());
-          void getCameraDevice(deviceId).then((r) => setDeviceInfo(r.device)).catch(() => {});
-        }}
-      />
     </SafeAreaView>
   );
 }
@@ -632,6 +549,11 @@ const styles = StyleSheet.create({
   previewCard:     { backgroundColor: durianTheme.colors.surface, borderColor: "#ECE8D8", borderRadius: 22, borderWidth: 1, gap: 12, padding: 16 },
   previewBox:      { aspectRatio: 1.4, backgroundColor: "#000", borderRadius: 16, overflow: "hidden", position: "relative" },
   previewImg:      { height: "100%", width: "100%" },
+  previewSlot:     { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 },
+  liveBadge:       { alignItems: "center", backgroundColor: "#fdecec", borderRadius: 99, flexDirection: "row", gap: 5,
+                     paddingHorizontal: 8, paddingVertical: 3 },
+  liveDot:         { backgroundColor: "#d64545", borderRadius: 3, height: 6, width: 6 },
+  liveText:        { color: "#b33a3a", fontSize: 10, fontWeight: "700" },
   previewError:    { alignItems: "center", flex: 1, gap: 10, justifyContent: "center" },
   previewErrorText:{ color: durianTheme.colors.mist, fontSize: 12, textAlign: "center" },
 
@@ -643,8 +565,6 @@ const styles = StyleSheet.create({
   pressed:         { opacity: 0.8, transform: [{ scale: 0.97 }] },
   disabled:        { opacity: 0.6 },
 
-  resultBanner:    { alignItems: "center", borderRadius: 12, flexDirection: "row", gap: 8, padding: 10 },
-  resultText:      { fontSize: 12, fontWeight: "700" },
   errorBanner:     { alignItems: "center", backgroundColor: "#fef2f2", borderRadius: 12, flexDirection: "row", gap: 8, padding: 10 },
   errorText:       { color: "#dc2626", fontSize: 12, flex: 1 },
 
@@ -658,9 +578,6 @@ const styles = StyleSheet.create({
   thumb:           { backgroundColor: durianTheme.colors.surface, borderColor: "#ECE8D8", borderRadius: 14, borderWidth: 1, overflow: "hidden", width: "47%" },
   thumbImg:        { aspectRatio: 1.3, width: "100%" },
   thumbTime:       { color: durianTheme.colors.muted, fontSize: 9, padding: 6 },
-  badge:           { bottom: 0, left: 0, paddingHorizontal: 6, paddingVertical: 4, position: "absolute", right: 0 },
-  badgeText:       { color: "#fff", fontSize: 9, fontWeight: "900", textAlign: "center" },
-
   // Modal
   modalOverlay:    { backgroundColor: "rgba(0,0,0,0.7)", flex: 1, justifyContent: "flex-end" },
   modalSheet:      { backgroundColor: durianTheme.colors.surface, borderTopLeftRadius: 28, borderTopRightRadius: 28, maxHeight: "92%", paddingBottom: 32 },
@@ -668,31 +585,24 @@ const styles = StyleSheet.create({
   modalTitle:      { color: durianTheme.colors.ink, fontSize: 14, fontWeight: "800" },
   modalImage:      { aspectRatio: 1.6, width: "100%" },
 
-  diagnosisCard:   { gap: 12, padding: 18 },
-  diagnosisHeader: { borderLeftColor: durianTheme.colors.moss, borderLeftWidth: 3, gap: 10, paddingLeft: 12 },
-  diseaseName:     { fontSize: 17, fontWeight: "900" },
-  confBar:         { borderRadius: 4, height: 6, overflow: "hidden", marginTop: 6 },
-  confFill:        { borderRadius: 4, height: "100%" },
-  confText:        { color: durianTheme.colors.muted, fontSize: 10, marginTop: 3 },
-  riskPill:        { alignSelf: "flex-start", borderRadius: 20, borderWidth: 1, marginTop: 4, paddingHorizontal: 10, paddingVertical: 4 },
-  riskText:        { fontSize: 11, fontWeight: "800" },
-  summary:         { color: durianTheme.colors.muted, fontSize: 13, lineHeight: 19 },
-  section:         { gap: 6 },
-  sectionTitle:    { color: durianTheme.colors.ink, fontSize: 12, fontWeight: "900", letterSpacing: 0.5, textTransform: "uppercase" },
-  bulletItem:      { color: durianTheme.colors.muted, fontSize: 12, lineHeight: 18 },
-  actionBox:       { backgroundColor: "#fef2f2", borderRadius: 12, padding: 12 },
-  aiPending:       { alignItems: "center", flexDirection: "row", gap: 10, padding: 18 },
-  aiPendingText:   { color: durianTheme.colors.muted, fontSize: 13 },
+  // Auto-capture schedule
+  scheduleHeader:  { alignItems: "center", flexDirection: "row", justifyContent: "space-between" },
+  scheduleHint:    { color: durianTheme.colors.muted, fontSize: 12 },
+  slotGrid:        { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  slot:            { borderColor: "#ECE8D8", borderRadius: 12, borderWidth: 1, minWidth: "30%", paddingVertical: 10, alignItems: "center", flexGrow: 1 },
+  slotActive:      { backgroundColor: durianTheme.colors.moss, borderColor: durianTheme.colors.moss },
+  slotText:        { color: durianTheme.colors.ink, fontSize: 13, fontWeight: "800" },
+  slotTextActive:  { color: "#fff" },
+  slotNote:        { color: durianTheme.colors.warning, fontSize: 9, fontWeight: "700" },
+  addTimeRow:      { flexDirection: "row", gap: 8 },
+  addTimeInput:    { borderColor: "#ECE8D8", borderRadius: 12, borderWidth: 1, color: durianTheme.colors.ink, flex: 1, fontSize: 14, paddingHorizontal: 12, paddingVertical: 9 },
+  addTimeBtn:      { alignItems: "center", borderColor: durianTheme.colors.moss, borderRadius: 12, borderWidth: 1, justifyContent: "center", paddingHorizontal: 14 },
+  addTimeBtnText:  { color: durianTheme.colors.moss, fontSize: 13, fontWeight: "800" },
+  switchTrack:     { backgroundColor: "#d6d3c4", borderRadius: 14, height: 28, justifyContent: "center", padding: 3, width: 50 },
+  switchTrackOn:   { backgroundColor: durianTheme.colors.moss },
+  switchThumb:     { backgroundColor: "#fff", borderRadius: 11, height: 22, width: 22 },
+  switchThumbOn:   { alignSelf: "flex-end" },
 
   // Camera config modal
   gearBtn:         { padding: 4 },
-  configLabel:     { color: durianTheme.colors.muted, fontSize: 12, lineHeight: 18 },
-  configInputRow:  { borderColor: "#ECE8D8", borderRadius: 12, borderWidth: 1, overflow: "hidden" },
-  configInput:     { color: durianTheme.colors.ink, fontSize: 13, padding: 12 },
-  pingBtn:         { alignItems: "center", borderColor: durianTheme.colors.moss, borderRadius: 12, borderWidth: 1.5, flexDirection: "row", gap: 6, justifyContent: "center", paddingVertical: 10 },
-  pingBtnText:     { color: durianTheme.colors.moss, fontSize: 13, fontWeight: "700" },
-  pingOk:          { alignItems: "center", backgroundColor: "#f0fdf4", borderRadius: 10, flexDirection: "row", gap: 8, padding: 10 },
-  pingFail:        { alignItems: "center", backgroundColor: "#fef2f2", borderRadius: 10, flexDirection: "row", gap: 8, padding: 10 },
-  saveBtn:         { alignItems: "center", backgroundColor: durianTheme.colors.moss, borderRadius: 14, flexDirection: "row", gap: 8, justifyContent: "center", paddingVertical: 13 },
-  saveBtnText:     { color: "#fff", fontSize: 14, fontWeight: "800" },
 });

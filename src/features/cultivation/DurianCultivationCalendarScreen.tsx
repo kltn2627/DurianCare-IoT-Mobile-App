@@ -13,7 +13,7 @@ import {
   Search,
   X,
 } from "lucide-react-native";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -29,7 +29,11 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { DurianScreenHeader } from "@/src/components/DurianScreenHeader";
-import { AuthApiError } from "@/src/features/auth/authApi";
+import { CompleteActivityModal } from "@/src/features/cultivation/CompleteActivityModal";
+import { deriveRecentMaterials, groupHistoryRecords } from "@/src/features/cultivation/api/historyRecords";
+import { ResidueRiskPanel } from "@/src/features/cultivation/ResidueRiskPanel";
+import { cultivationError } from "./api/cultivationError";
+import { createHistoryCache, getCultivationRevision, notifyCultivationChanged, saveCompletionAndRefresh, subscribeCultivation } from "./api/cultivationRefresh";
 import {
   approveCultivationActivity,
   cancelCultivationActivity,
@@ -86,6 +90,7 @@ import type {
   AgriculturalInput,
   ActivityExecution,
   ActivityInputUsage,
+  CompleteCultivationActivityRequest,
   AuthorizedFarm,
   CareFarmOption,
   CareHistoryResponse,
@@ -160,7 +165,7 @@ const defaultFarmSetupDraft: FarmSetupDraft = {
   crop: "DURIAN",
   farmName: "",
   seasonName: "",
-  startDate: new Date().toISOString().slice(0, 10),
+  startDate: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10),
   variety: "",
   zoneName: "",
 };
@@ -182,8 +187,7 @@ function hasPermission(role: string | undefined, permission: "view" | "managePla
 }
 
 function friendlyError(error: unknown, fallback: string) {
-  if (error instanceof AuthApiError && error.status === 403) return "Tài khoản hiện tại chưa có quyền thực hiện thao tác này.";
-  return error instanceof Error && error.message ? error.message : fallback;
+  return cultivationError(error, fallback);
 }
 
 function isActive(activity: CultivationActivity) {
@@ -224,6 +228,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ACTIVE");
   const [selectedActivity, setSelectedActivity] = useState<CultivationActivity | null>(null);
+  const [completingActivity, setCompletingActivity] = useState<CultivationActivity | null>(null);
   const [activityDraft, setActivityDraft] = useState<ActivityDraft>(defaultActivityDraft);
   const [planDraft, setPlanDraft] = useState<PlanDraft>(defaultPlanDraft);
   const [farmSetupDraft, setFarmSetupDraft] = useState<FarmSetupDraft>(defaultFarmSetupDraft);
@@ -239,17 +244,27 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
   const [notice, setNotice] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState("");
   const [careHistory, setCareHistory] = useState<CareHistoryResponse>(emptyCareHistory);
+  const [careHistorySeasonId, setCareHistorySeasonId] = useState("");
   const [careHistoryError, setCareHistoryError] = useState<string | null>(null);
   const [careHistoryLoading, setCareHistoryLoading] = useState(false);
 
   const role = session?.user.backendRole;
   const actorId = session?.user.id ?? "";
+  const dataRequest = useRef(0);
+  const currentActor = useRef(actorId);
+  currentActor.current = actorId;
+  const historyRequest = useRef(0);
+  const historyCache = useMemo(() => createHistoryCache(getCareHistory), [actorId]);
+  const cultivationRevision = useSyncExternalStore(subscribeCultivation, getCultivationRevision, getCultivationRevision);
+  const residueRevision = useMemo(() => ({ data, cultivationRevision }), [data, cultivationRevision]);
   const canView = hasPermission(role, "view");
   const canExecute = hasPermission(role, "execute");
   const canManagePlan = hasPermission(role, "managePlan");
 
   const loadData = useCallback(
     async function loadData(options?: { silent?: boolean }) {
+      if (currentActor.current !== actorId) return;
+      const request = ++dataRequest.current;
       if (!canView) {
         setLoading(false);
         return;
@@ -260,7 +275,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
       try {
         const [owned, authorized, plans, activities, inputs] = await Promise.allSettled([
           listOwnedFarms(),
-          listAuthorizedFarms(),
+          role === "FARMER" ? Promise.resolve([]) : listAuthorizedFarms(),
           listCultivationPlans(),
           listCultivationActivities(),
           listAgriculturalInputs({ status: "VERIFIED" }),
@@ -276,6 +291,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
           ...activities.value.map((activity) => activity.farmId),
         ].filter(Boolean)));
         const seasonResults = await Promise.allSettled(farmIds.map((farmId) => listCultivationSeasons({ farmId })));
+        if (request !== dataRequest.current) return;
         const next: CareData = {
           activities: activities.value,
           authorizedFarms,
@@ -300,49 +316,64 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
         setSelection((current) => reconcileFoundationSelection(next, current));
         setLastSyncedAt(new Intl.DateTimeFormat("vi-VN", { hour: "2-digit", minute: "2-digit" }).format(new Date()));
       } catch (caught) {
+        if (request !== dataRequest.current) return;
         setError(friendlyError(caught, "Không thể tải dữ liệu lịch chăm sóc."));
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (request === dataRequest.current) { setLoading(false); setRefreshing(false); }
       }
     },
-    [canView],
+    [canView, role, actorId],
   );
 
   useEffect(() => {
     setData(emptyData);
     setCareHistory(emptyCareHistory);
+    setCareHistorySeasonId("");
     setCareHistoryError(null);
     setSelection(emptyFoundationSelection);
     setSelectedActivity(null);
+    setCompletingActivity(null);
     setFarmSetupDraft(defaultFarmSetupDraft);
     void loadData();
+    return () => { dataRequest.current++; historyRequest.current++; };
   }, [loadData, session?.user.id]);
 
   const loadCareHistory = useCallback(
-    async function loadCareHistory(seasonId = selection.seasonId) {
+    async function loadCareHistory(seasonId = selection.seasonId, force = false) {
+      if (currentActor.current !== actorId) return;
+      const request = ++historyRequest.current;
       setCareHistoryError(null);
+      setCareHistorySeasonId("");
       if (!seasonId) {
         setCareHistory(emptyCareHistory);
+        setCareHistoryLoading(false);
         return;
       }
       setCareHistoryLoading(true);
       try {
-        setCareHistory(await getCareHistory(seasonId));
+        if (force) historyCache.invalidate(seasonId);
+        const history = await historyCache.get(seasonId);
+        if (request !== historyRequest.current) return;
+        setCareHistory(history);
+        setCareHistorySeasonId(seasonId);
       } catch (caught) {
+        if (request !== historyRequest.current) return;
         setCareHistory(emptyCareHistory);
         setCareHistoryError(friendlyError(caught, "Không thể tải lịch sử chăm sóc."));
       } finally {
-        setCareHistoryLoading(false);
+        if (request === historyRequest.current) setCareHistoryLoading(false);
       }
     },
-    [selection.seasonId],
+    [selection.seasonId, historyCache, actorId],
   );
 
   useEffect(() => {
+    historyRequest.current++;
     setCareHistory(emptyCareHistory);
+    setCareHistorySeasonId("");
     setCareHistoryError(null);
     if (view === "history" && selection.seasonId) void loadCareHistory(selection.seasonId);
+    return () => { historyRequest.current++; };
   }, [loadCareHistory, selection.seasonId, view]);
 
   const farms = useMemo(() => buildFoundationFarmOptions(data), [data]);
@@ -389,7 +420,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
   function refresh() {
     setRefreshing(true);
     void loadData({ silent: true });
-    if (view === "history") void loadCareHistory();
+    if (view === "history") void loadCareHistory(selection.seasonId, true);
   }
 
   function selectFarm(farmId: string) {
@@ -417,7 +448,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
         }
         const farm = await createOwnedFarm({ name: farmSetupDraft.farmName.trim() });
         setSelection({ farmId: farm.id, seasonId: "", zoneId: "" });
-        setNotice("Đã tạo trang trại trên backend. Tiếp tục tạo khu canh tác.");
+        setNotice("Đã tạo trang trại. Tiếp tục tạo khu canh tác.");
       } else if (!zones.length) {
         const farmId = selection.farmId || farms[0]?.farmId;
         if (!farmId || !farmSetupDraft.zoneName.trim()) {
@@ -426,7 +457,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
         }
         const zone = await createFarmZone(farmId, { name: farmSetupDraft.zoneName.trim() });
         setSelection({ farmId, seasonId: "", zoneId: zone.id });
-        setNotice("Đã tạo khu canh tác trên backend. Tiếp tục tạo mùa vụ.");
+        setNotice("Đã tạo khu canh tác. Tiếp tục tạo mùa vụ.");
       } else {
         const farmId = selection.farmId || farms[0]?.farmId;
         const zoneId = selection.zoneId || zones[0]?.zoneId;
@@ -444,7 +475,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
           variety: farmSetupDraft.variety.trim() || null,
         });
         setSelection({ farmId, seasonId: season.id, zoneId });
-        setNotice("Đã tạo mùa vụ trên backend. Calendar, Harvest và Compliance có thể dùng ngữ cảnh này.");
+        setNotice("Đã tạo mùa vụ. Lịch chăm sóc, thu hoạch và xuất khẩu đã dùng được mùa vụ này.");
         setShowFarmSetupForm(false);
       }
       setFarmSetupDraft(defaultFarmSetupDraft);
@@ -489,7 +520,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
         title: activityDraft.title.trim(),
       });
       setShowActivityForm(false);
-      setNotice("Đã tạo công việc chăm sóc trên backend.");
+      setNotice("Đã tạo công việc chăm sóc.");
       await loadData({ silent: true });
     } catch (caught) {
       setError(friendlyError(caught, "Không thể tạo công việc."));
@@ -517,7 +548,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
       });
       setShowPlanForm(false);
       setPlanDraft(defaultPlanDraft);
-      setNotice("Đã tạo kế hoạch mùa vụ trên backend.");
+      setNotice("Đã tạo kế hoạch mùa vụ.");
       await loadData({ silent: true });
     } catch (caught) {
       setError(friendlyError(caught, "Không thể tạo kế hoạch."));
@@ -544,7 +575,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
         title: draft.title.trim(),
       });
       setSelectedActivity(updated);
-      setNotice("Đã cập nhật công việc trên backend.");
+      setNotice("Đã cập nhật công việc.");
       await loadData({ silent: true });
     } catch (caught) {
       setError(friendlyError(caught, "Không thể cập nhật công việc."));
@@ -554,29 +585,40 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
   }
 
   async function changeStatus(activity: CultivationActivity, action: StatusAction) {
+    if (action === "complete") {
+      setSelectedActivity(null);
+      setCompletingActivity(activity);
+      void loadCareHistory(activity.cultivationSeasonId);
+      return;
+    }
     setSubmitting(true);
     try {
       if (action === "start") await startCultivationActivity(activity.id);
       if (action === "skip") await skipCultivationActivity(activity.id);
       if (action === "cancel") await cancelCultivationActivity(activity.id);
-      if (action === "complete") {
-        const now = new Date().toISOString();
-        await completeCultivationActivity(activity.id, {
-          actualArea: 0,
-          actualTreeCount: 0,
-          completedAt: now,
-          evidenceFiles: [],
-          executedBy: actorId,
-          inputUsages: [],
-          startedAt: now,
-          weatherSnapshot: {},
-        });
-      }
       setSelectedActivity(null);
       setNotice("Đã cập nhật trạng thái công việc.");
       await loadData({ silent: true });
     } catch (caught) {
       setError(friendlyError(caught, "Không thể cập nhật trạng thái."));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function submitCompletion(id: string, payload: CompleteCultivationActivityRequest) {
+    setSubmitting(true);
+    setError(null);
+    try {
+      const seasonId = completingActivity?.cultivationSeasonId;
+      await saveCompletionAndRefresh(() => completeCultivationActivity(id, payload), () => {
+        if (seasonId) historyCache.invalidate(seasonId);
+        notifyCultivationChanged();
+      }, [() => loadData({ silent: true }), () => seasonId ? loadCareHistory(seasonId) : Promise.resolve()]);
+      setNotice("Đã ghi nhật ký thực hiện.");
+    } catch (caught) {
+      setError(friendlyError(caught, "Không thể hoàn thành công việc."));
+      throw caught;
     } finally {
       setSubmitting(false);
     }
@@ -639,7 +681,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
 
   return (
     <SafeAreaView style={styles.safeArea} edges={["top"]}>
-      <DurianScreenHeader eyebrow={entryPoint === "farm" ? "KHU CANH TÁC" : "LỊCH CHĂM SÓC"} icon={CalendarCheck} title={entryPoint === "farm" ? "Farm, khu & mùa vụ" : "Lịch chăm sóc vụ mùa"} subtitle={lastSyncedAt ? `Đồng bộ lúc ${lastSyncedAt}` : "Dữ liệu lấy từ backend thật"} />
+      <DurianScreenHeader eyebrow={entryPoint === "farm" ? "KHU CANH TÁC" : "LỊCH CHĂM SÓC"} icon={CalendarCheck} title={entryPoint === "farm" ? "Farm, khu & mùa vụ" : "Lịch chăm sóc vụ mùa"} subtitle={lastSyncedAt ? `Đồng bộ lúc ${lastSyncedAt}` : "Dữ liệu vườn của bạn"} />
       <ScrollView contentContainerStyle={styles.content} refreshControl={<RefreshControl colors={[durianTheme.colors.moss]} onRefresh={refresh} refreshing={refreshing} tintColor={durianTheme.colors.moss} />} showsVerticalScrollIndicator={false}>
         <ContextPanel canSetup={canManagePlan} farms={farms} loading={loading} onFarmChange={selectFarm} onOpenSetup={() => setShowFarmSetupForm(true)} onRefresh={refresh} onSeasonChange={(seasonId) => setSelection((current) => ({ ...current, seasonId }))} onZoneChange={selectZone} seasons={seasons} selection={selection} warning={warning} zones={zones} />
         {error ? <MessageCard kind="error" message={error} /> : null}
@@ -685,18 +727,22 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
             <TaskList activities={filteredTasks} canExecute={canExecute} emptyText="Không có công việc phù hợp bộ lọc." inputs={data.inputs} onApprove={approveActivity} onOpenDetail={setSelectedActivity} onReject={openRejectActivity} onStatusChange={changeStatus} zones={zones} />
           </View>
         ) : null}
-        {!loading && view === "history" ? <CareHistoryView error={careHistoryError} history={careHistory} loading={careHistoryLoading} onRetry={() => void loadCareHistory()} /> : null}
+        {!loading && view === "history" ? <>
+          <ResidueRiskPanel key={`${actorId}:${selection.seasonId}:${selection.zoneId}`} seasonId={selection.seasonId} plotId={selection.zoneId} revision={residueRevision} />
+          <CareHistoryView error={careHistoryError} history={careHistorySeasonId === selection.seasonId ? careHistory : emptyCareHistory} loading={careHistoryLoading} onRetry={() => void loadCareHistory(selection.seasonId, true)} />
+        </> : null}
         {!loading && view === "more" ? (
           <View style={styles.section}>
             <Text style={styles.sectionTitle}>Kế hoạch mùa vụ</Text>
-            <Text style={styles.sectionSubtitle}>Season được lấy từ `cultivationSeasonId` của kế hoạch/công việc backend.</Text>
+            <Text style={styles.sectionSubtitle}>Mùa vụ lấy theo kế hoạch và công việc đã tạo.</Text>
             {canManagePlan ? <Pressable onPress={() => setShowPlanForm(true)} style={styles.fullButton}><Plus color={durianTheme.colors.white} size={18} /><Text style={styles.fullButtonText}>Tạo kế hoạch theo season đang chọn</Text></Pressable> : null}
             {plans.length ? plans.map((plan) => <View key={plan.id} style={styles.planCard}><Text style={styles.planName}>{plan.name}</Text><Text style={styles.planMeta}>{formatDate(plan.startDate)} - {formatDate(plan.expectedHarvestDate)} · {plan.status}</Text><Text style={styles.planMeta}>Thị trường: {plan.targetMarketCodes.join(", ") || "Chưa có"}</Text></View>) : <EmptyState text="Chưa có kế hoạch mùa vụ trong farm/khu/season đang chọn." />}
           </View>
         ) : null}
       </ScrollView>
       <ActivityDetailModal activity={selectedActivity} canExecute={canExecute} inputs={data.inputs} onApprove={approveActivity} onClose={() => setSelectedActivity(null)} onReject={openRejectActivity} onStatusChange={changeStatus} onUpdate={submitUpdateActivity} submitting={submitting} zones={zones} />
-      <FarmSetupModal draft={farmSetupDraft} farms={farms} onChange={setFarmSetupDraft} onClose={() => setShowFarmSetupForm(false)} onSubmit={submitFarmSetup} seasons={seasons} submitting={submitting} visible={showFarmSetupForm} zones={zones} />
+      <CompleteActivityModal activity={completingActivity} actorId={actorId} actorName={session?.user.fullName ?? actorId} recentMaterials={careHistorySeasonId === completingActivity?.cultivationSeasonId ? deriveRecentMaterials(careHistory) : []} recentLoading={careHistoryLoading} recentError={careHistoryError} onRetryRecent={() => void loadCareHistory(completingActivity?.cultivationSeasonId, true)} onClose={() => setCompletingActivity(null)} onSubmit={submitCompletion} />
+      <FarmSetupModal draft={farmSetupDraft} farms={farms} onChange={setFarmSetupDraft} onClose={() => setShowFarmSetupForm(false)} onSubmit={submitFarmSetup} selection={selection} submitting={submitting} visible={showFarmSetupForm} zones={zones} />
       <ActivityFormModal draft={activityDraft} inputs={data.inputs} onChange={setActivityDraft} onClose={() => setShowActivityForm(false)} onSubmit={submitCreateActivity} plans={plans} submitting={submitting} visible={showActivityForm} />
       <PlanFormModal draft={planDraft} onChange={setPlanDraft} onClose={() => setShowPlanForm(false)} onSubmit={submitCreatePlan} selection={selection} submitting={submitting} visible={showPlanForm} />
       <RejectActivityModal draft={rejectDraft} onChangeReason={(reason) => setRejectDraft((current) => (current ? { ...current, reason } : current))} onClose={() => setRejectDraft(null)} onSubmit={submitRejectActivity} submitting={submitting} />
@@ -707,11 +753,12 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
 function ContextPanel({ canSetup, farms, loading, onFarmChange, onOpenSetup, onRefresh, onSeasonChange, onZoneChange, seasons, selection, warning, zones }: { canSetup: boolean; farms: CareFarmOption[]; loading: boolean; onFarmChange: (id: string) => void; onOpenSetup: () => void; onRefresh: () => void; onSeasonChange: (id: string) => void; onZoneChange: (id: string) => void; seasons: CareSeasonOption[]; selection: CareFoundationSelection; warning: string | null; zones: CareZoneOption[] }) {
   return (
     <View style={styles.contextCard}>
-      <View style={styles.contextTop}><View><Text style={styles.contextTitle}>Ngữ cảnh chăm sóc</Text><Text style={styles.contextSubtitle}>Farm → khu canh tác → season từ API thật.</Text></View><Pressable disabled={loading} onPress={onRefresh} style={styles.refreshButton}>{loading ? <ActivityIndicator color={durianTheme.colors.moss} size="small" /> : <RefreshCw color={durianTheme.colors.moss} size={17} />}</Pressable></View>
+      <View style={styles.contextTop}><View><Text style={styles.contextTitle}>Ngữ cảnh chăm sóc</Text><Text style={styles.contextSubtitle}>Chọn trang trại, khu canh tác và mùa vụ.</Text></View><Pressable disabled={loading} onPress={onRefresh} style={styles.refreshButton}>{loading ? <ActivityIndicator color={durianTheme.colors.moss} size="small" /> : <RefreshCw color={durianTheme.colors.moss} size={17} />}</Pressable></View>
       <SelectorRow emptyText="Chưa có farm thật." label="Trang trại" onChange={onFarmChange} options={farms.map((farm) => ({ id: farm.farmId, label: farm.label }))} selectedId={selection.farmId} />
       <SelectorRow disabled={!selection.farmId} emptyText={selection.farmId ? "Farm này chưa có khu canh tác trong dữ liệu thật." : "Chọn farm trước."} label="Khu canh tác" onChange={onZoneChange} options={zones.map((zone) => ({ id: zone.zoneId, label: zone.label }))} selectedId={selection.zoneId} />
-      <SelectorRow disabled={!selection.zoneId} emptyText={selection.zoneId ? "Khu này chưa có season trong dữ liệu thật." : "Chọn khu trước."} label="Season" onChange={onSeasonChange} options={seasons.map((season) => ({ id: season.seasonId, label: season.label }))} selectedId={selection.seasonId} />
-      {canSetup ? <Pressable onPress={onOpenSetup} style={styles.fullButtonSecondary}><Text style={styles.fullButtonSecondaryText}>Thiết lập farm / khu / season</Text></Pressable> : null}
+      <SelectorRow disabled={!selection.zoneId} emptyText={selection.zoneId ? "Khu này chưa có mùa vụ." : "Chọn khu trước."} label="Mùa vụ" onChange={onSeasonChange} options={seasons.map((season) => ({ id: season.seasonId, label: season.label }))} selectedId={selection.seasonId} />
+      {canSetup && selection.zoneId ? <Pressable onPress={onOpenSetup} style={styles.fullButtonSecondary}><Text style={styles.fullButtonSecondaryText}>+ Thêm mùa vụ cho khu này</Text></Pressable> : null}
+      {canSetup && !selection.zoneId ? <Pressable onPress={onOpenSetup} style={styles.fullButtonSecondary}><Text style={styles.fullButtonSecondaryText}>Thiết lập trang trại / khu canh tác</Text></Pressable> : null}
       {warning ? <MessageCard compact kind="warning" message={warning} /> : null}
     </View>
   );
@@ -722,19 +769,7 @@ function SelectorRow({ disabled, emptyText, label, onChange, options, selectedId
 }
 
 function CareHistoryView({ error, history, loading, onRetry }: { error: string | null; history: CareHistoryResponse; loading: boolean; onRetry: () => void }) {
-  const executionsByActivity = new Map<string, ActivityExecution[]>();
-  history.executions.forEach((execution) => {
-    const items = executionsByActivity.get(execution.cultivationActivityId) ?? [];
-    items.push(execution);
-    executionsByActivity.set(execution.cultivationActivityId, items);
-  });
-
-  const usageByExecution = new Map<string, ActivityInputUsage[]>();
-  history.inputUsages.forEach((usage) => {
-    const items = usageByExecution.get(usage.activityExecutionId) ?? [];
-    items.push(usage);
-    usageByExecution.set(usage.activityExecutionId, items);
-  });
+  const { executionsByActivity, usagesByExecution: usageByExecution } = groupHistoryRecords(history);
 
   const sortedActivities = [...history.activities].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   const hasHistory = sortedActivities.length > 0 || history.executions.length > 0 || history.inputUsages.length > 0;
@@ -744,7 +779,7 @@ function CareHistoryView({ error, history, loading, onRetry }: { error: string |
       <View style={styles.sectionHeader}>
         <View style={styles.sectionCopy}>
           <Text style={styles.sectionTitle}>Lịch sử chăm sóc</Text>
-          <Text style={styles.sectionSubtitle}>Dữ liệu đọc trực tiếp từ endpoint care-history của backend theo season đang chọn.</Text>
+          <Text style={styles.sectionSubtitle}>Lịch sử chăm sóc của mùa vụ đang chọn.</Text>
         </View>
         <IconButton label="Tải lại" onPress={onRetry} />
       </View>
@@ -763,7 +798,7 @@ function CareHistoryView({ error, history, loading, onRetry }: { error: string |
               </View>
             </View>
             {activity.description ? <Text style={styles.historyBody}>{activity.description}</Text> : null}
-            {executions.length ? executions.map((execution) => <ExecutionBlock execution={execution} key={execution.id} usages={usageByExecution.get(execution.id) ?? []} />) : <Text style={styles.emptyInline}>Backend chưa ghi execution cho công việc này.</Text>}
+            {executions.length ? executions.map((execution) => <ExecutionBlock execution={execution} key={execution.id} usages={usageByExecution.get(execution.id) ?? []} />) : <Text style={styles.emptyInline}>Chưa có lần thực hiện nào cho công việc này.</Text>}
           </View>
         );
       })}
@@ -789,11 +824,15 @@ function ExecutionBlock({ execution, usages }: { execution: ActivityExecution; u
           {usages.map((usage) => (
             <View key={usage.id} style={styles.usagePill}>
               <Text style={styles.usageText}>{usage.agriculturalInputSnapshot?.productName ?? usage.agriculturalInputId}</Text>
-              <Text style={styles.usageMeta}>{usage.quantityUsed} {usage.quantityUnit}{usage.calculatedSafeHarvestDate ? ` · safe ${formatDate(usage.calculatedSafeHarvestDate)}` : ""}</Text>
+              <Text style={styles.usageMeta}>{usage.agriculturalInputSnapshot?.category ?? "Chưa rõ loại"} · {usage.quantityUsed} {usage.quantityUnit}</Text>
+              {usage.batchNumber ? <Text style={styles.usageMeta}>Batch/Lot: {usage.batchNumber}</Text> : null}
+              {usage.activeIngredientSnapshots?.length ? <Text style={styles.usageMeta}>Hoạt chất: {usage.activeIngredientSnapshots.map((ingredient) => ingredient.name).join(", ")}</Text> : null}
+              {usage.agriculturalInputSnapshot?.preHarvestIntervalDays != null ? <Text style={styles.usageMeta}>PHI: {usage.agriculturalInputSnapshot.preHarvestIntervalDays} ngày</Text> : null}
+              {usage.calculatedSafeHarvestDate ? <Text style={styles.usageMeta}>Ngày an toàn dự kiến: {formatDate(usage.calculatedSafeHarvestDate)}</Text> : null}
             </View>
           ))}
         </View>
-      ) : null}
+      ) : <Text style={styles.emptyInline}>Không có dữ liệu vật tư được ghi nhận.</Text>}
     </View>
   );
 }
@@ -841,26 +880,26 @@ function ActivityDetailModal({ activity, canExecute, inputs, onApprove, onClose,
   const actions = statusActions(activity);
   const names = inputNames(activity, inputs);
   const reviewable = canReviewActivity(activity);
-  return <Modal animationType="slide" onRequestClose={onClose} visible><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>Chi tiết công việc</Text><Pressable onPress={() => setEditing((value) => !value)} style={styles.modalIconButton}><Edit3 color={durianTheme.colors.moss} size={18} /></Pressable></View><ScrollView contentContainerStyle={styles.modalContent}>{editing ? <View style={styles.formCard}><FormInput label="Tên công việc" onChangeText={(title) => setDraft({ ...draft, title })} value={draft.title} /><FormInput label="Mô tả" multiline onChangeText={(description) => setDraft({ ...draft, description })} value={draft.description} /><FormInput label="Bắt đầu (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledStartAt) => setDraft({ ...draft, scheduledStartAt })} value={draft.scheduledStartAt} /><FormInput label="Kết thúc (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledEndAt) => setDraft({ ...draft, scheduledEndAt })} value={draft.scheduledEndAt} /><Pressable disabled={submitting} onPress={() => onUpdate(activity, draft)} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Check color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Lưu cập nhật</Text></Pressable></View> : <View style={styles.detailPanel}><Text style={styles.detailTitle}>{activity.title}</Text><StatusPill status={status} /><InfoRow label="Loại công việc" value={activityTypeLabels[activity.activityType]} /><InfoRow label="Thời gian bắt đầu" value={formatDateTime(activity.scheduledStartAt)} /><InfoRow label="Thời gian kết thúc" value={formatDateTime(activity.scheduledEndAt)} /><InfoRow label="Khu canh tác" value={zoneLabel} /><InfoRow label="Farm ID" value={activity.farmId} /><InfoRow label="Season ID" value={activity.cultivationSeasonId} /><InfoRow label="Plan ID" value={activity.cultivationPlanId} /><InfoRow label="Người được giao" value={activity.assignedUserIds.join(", ") || "Chưa gán"} /><InfoRow label="Phê duyệt" value={activity.approvalRequired ? "Cần phê duyệt" : "Không yêu cầu"} />{activity.approvedAt ? <InfoRow label="Đã duyệt lúc" value={formatDateTime(activity.approvedAt)} /> : null}{activity.approvedBy ? <InfoRow label="Người duyệt/từ chối" value={activity.approvedBy} /> : null}{activity.rejectionReason ? <InfoRow label="Lý do từ chối" value={activity.rejectionReason} /> : null}<InfoRow label="Vật tư" value={names.join(", ") || "Chưa gắn vật tư"} /><InfoRow label="Tạo lúc" value={formatDateTime(activity.createdAt)} /><InfoRow label="Cập nhật lúc" value={formatDateTime(activity.updatedAt)} />{activity.description ? <Text style={styles.detailDescription}>{activity.description}</Text> : null}</View>}{!editing && canExecute && reviewable ? <View style={styles.modalActions}><Pressable disabled={submitting} onPress={() => onApprove(activity)} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Check color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Phê duyệt công việc</Text></Pressable><Pressable disabled={submitting} onPress={() => onReject(activity)} style={styles.fullButtonDanger}><Text style={styles.fullButtonDangerText}>Từ chối công việc</Text></Pressable></View> : null}{!editing && canExecute && actions.length ? <View style={styles.modalActions}>{actions.map((action) => <Pressable disabled={submitting} key={action.value} onPress={() => onStatusChange(activity, action.value)} style={styles.fullButtonSecondary}><Text style={styles.fullButtonSecondaryText}>{action.label}</Text></Pressable>)}</View> : null}</ScrollView></SafeAreaView></Modal>;
+  return <Modal animationType="slide" onRequestClose={onClose} visible><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>Chi tiết công việc</Text>{activity.status !== "COMPLETED" && activity.status !== "CANCELLED" ? <Pressable onPress={() => setEditing((value) => !value)} style={styles.modalIconButton}><Edit3 color={durianTheme.colors.moss} size={18} /></Pressable> : <View style={styles.modalIconButton} />}</View><ScrollView contentContainerStyle={styles.modalContent}>{editing ? <View style={styles.formCard}><FormInput label="Tên công việc" onChangeText={(title) => setDraft({ ...draft, title })} value={draft.title} /><FormInput label="Mô tả" multiline onChangeText={(description) => setDraft({ ...draft, description })} value={draft.description} /><FormInput label="Bắt đầu (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledStartAt) => setDraft({ ...draft, scheduledStartAt })} value={draft.scheduledStartAt} /><FormInput label="Kết thúc (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledEndAt) => setDraft({ ...draft, scheduledEndAt })} value={draft.scheduledEndAt} /><Pressable disabled={submitting} onPress={() => onUpdate(activity, draft)} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Check color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Lưu cập nhật</Text></Pressable></View> : <View style={styles.detailPanel}><Text style={styles.detailTitle}>{activity.title}</Text><StatusPill status={status} /><InfoRow label="Loại công việc" value={activityTypeLabels[activity.activityType]} /><InfoRow label="Thời gian bắt đầu" value={formatDateTime(activity.scheduledStartAt)} /><InfoRow label="Thời gian kết thúc" value={formatDateTime(activity.scheduledEndAt)} /><InfoRow label="Khu canh tác" value={zoneLabel} /><InfoRow label="Farm ID" value={activity.farmId} /><InfoRow label="Season ID" value={activity.cultivationSeasonId} /><InfoRow label="Plan ID" value={activity.cultivationPlanId} /><InfoRow label="Người được giao" value={activity.assignedUserIds.join(", ") || "Chưa gán"} /><InfoRow label="Phê duyệt" value={activity.approvalRequired ? "Cần phê duyệt" : "Không yêu cầu"} />{activity.approvedAt ? <InfoRow label="Đã duyệt lúc" value={formatDateTime(activity.approvedAt)} /> : null}{activity.approvedBy ? <InfoRow label="Người duyệt/từ chối" value={activity.approvedBy} /> : null}{activity.rejectionReason ? <InfoRow label="Lý do từ chối" value={activity.rejectionReason} /> : null}<InfoRow label="Vật tư" value={names.join(", ") || "Chưa gắn vật tư"} /><InfoRow label="Tạo lúc" value={formatDateTime(activity.createdAt)} /><InfoRow label="Cập nhật lúc" value={formatDateTime(activity.updatedAt)} />{activity.description ? <Text style={styles.detailDescription}>{activity.description}</Text> : null}</View>}{!editing && canExecute && reviewable ? <View style={styles.modalActions}><Pressable disabled={submitting} onPress={() => onApprove(activity)} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Check color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Phê duyệt công việc</Text></Pressable><Pressable disabled={submitting} onPress={() => onReject(activity)} style={styles.fullButtonDanger}><Text style={styles.fullButtonDangerText}>Từ chối công việc</Text></Pressable></View> : null}{!editing && canExecute && actions.length ? <View style={styles.modalActions}>{actions.map((action) => <Pressable disabled={submitting} key={action.value} onPress={() => onStatusChange(activity, action.value)} style={styles.fullButtonSecondary}><Text style={styles.fullButtonSecondaryText}>{action.label}</Text></Pressable>)}</View> : null}</ScrollView></SafeAreaView></Modal>;
 }
 
 function RejectActivityModal({ draft, onChangeReason, onClose, onSubmit, submitting }: { draft: RejectDraft | null; onChangeReason: (reason: string) => void; onClose: () => void; onSubmit: () => void; submitting: boolean }) {
-  return <Modal animationType="slide" onRequestClose={onClose} transparent visible={Boolean(draft)}><View style={styles.rejectBackdrop}><View style={styles.rejectSheet}><View style={styles.sectionHeader}><View style={styles.sectionCopy}><Text style={styles.sectionTitle}>Từ chối công việc</Text><Text style={styles.sectionSubtitle}>{draft?.activity.title ?? "Công việc đang chờ duyệt"}</Text></View><Pressable disabled={submitting} onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable></View><FormInput label="Lý do từ chối" multiline onChangeText={onChangeReason} placeholder="Nhập lý do để lưu vào backend" value={draft?.reason ?? ""} /><View style={styles.modalActions}><Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButtonDanger}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : null}<Text style={styles.fullButtonDangerText}>Xác nhận từ chối</Text></Pressable><Pressable disabled={submitting} onPress={onClose} style={styles.fullButtonSecondary}><Text style={styles.fullButtonSecondaryText}>Hủy</Text></Pressable></View></View></View></Modal>;
+  return <Modal animationType="slide" onRequestClose={onClose} transparent visible={Boolean(draft)}><View style={styles.rejectBackdrop}><View style={styles.rejectSheet}><View style={styles.sectionHeader}><View style={styles.sectionCopy}><Text style={styles.sectionTitle}>Từ chối công việc</Text><Text style={styles.sectionSubtitle}>{draft?.activity.title ?? "Công việc đang chờ duyệt"}</Text></View><Pressable disabled={submitting} onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable></View><FormInput label="Lý do từ chối" multiline onChangeText={onChangeReason} placeholder="Nhập lý do để lưu" value={draft?.reason ?? ""} /><View style={styles.modalActions}><Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButtonDanger}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : null}<Text style={styles.fullButtonDangerText}>Xác nhận từ chối</Text></Pressable><Pressable disabled={submitting} onPress={onClose} style={styles.fullButtonSecondary}><Text style={styles.fullButtonSecondaryText}>Hủy</Text></Pressable></View></View></View></Modal>;
 }
 
-function FarmSetupModal({ draft, farms, onChange, onClose, onSubmit, seasons, submitting, visible, zones }: { draft: FarmSetupDraft; farms: CareFarmOption[]; onChange: (draft: FarmSetupDraft) => void; onClose: () => void; onSubmit: () => void; seasons: CareSeasonOption[]; submitting: boolean; visible: boolean; zones: CareZoneOption[] }) {
-  const step = !farms.length ? "farm" : !zones.length ? "zone" : !seasons.length ? "season" : "season";
+function FarmSetupModal({ draft, farms, onChange, onClose, onSubmit, selection, submitting, visible, zones }: { draft: FarmSetupDraft; farms: CareFarmOption[]; onChange: (draft: FarmSetupDraft) => void; onClose: () => void; onSubmit: () => void; selection: CareFoundationSelection; submitting: boolean; visible: boolean; zones: CareZoneOption[] }) {
+  const step = !farms.length ? "farm" : !zones.length ? "zone" : "season";
   const title = step === "farm" ? "Tạo trang trại" : step === "zone" ? "Tạo khu canh tác" : "Tạo mùa vụ";
-  const helper = step === "farm" ? "Tạo farm sở hữu bởi tài khoản Farmer hiện tại." : step === "zone" ? "Khu canh tác sẽ được lưu trong farm catalog thật." : "Season sẽ được lưu bằng cultivation season catalog thật.";
-  return <Modal animationType="slide" onRequestClose={onClose} visible={visible}><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>{title}</Text><View style={styles.modalIconButton} /></View><ScrollView contentContainerStyle={styles.modalContent}><View style={styles.formCard}><MessageCard compact kind="warning" message={helper} />{step === "farm" ? <FormInput label="Tên trang trại" onChangeText={(farmName) => onChange({ ...draft, farmName })} placeholder="Trang trại Minh Phát" value={draft.farmName} /> : null}{step === "zone" ? <FormInput label="Tên khu canh tác" onChangeText={(zoneName) => onChange({ ...draft, zoneName })} placeholder="Khu Ri6 A1" value={draft.zoneName} /> : null}{step === "season" ? <><FormInput label="Tên mùa vụ" onChangeText={(seasonName) => onChange({ ...draft, seasonName })} placeholder="Vụ mùa 2026" value={draft.seasonName} /><FormInput label="Ngày bắt đầu (YYYY-MM-DD)" onChangeText={(startDate) => onChange({ ...draft, startDate })} value={draft.startDate} /><FormInput label="Cây trồng" onChangeText={(crop) => onChange({ ...draft, crop })} value={draft.crop} /><FormInput label="Giống" onChangeText={(variety) => onChange({ ...draft, variety })} placeholder="Ri6, Dona..." value={draft.variety} /></> : null}<Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Plus color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>{title}</Text></Pressable></View></ScrollView></SafeAreaView></Modal>;
+  const helper = step === "farm" ? "Tạo trang trại cho tài khoản hiện tại." : step === "zone" ? "Tạo khu canh tác trong trang trại đang chọn." : "Mùa vụ mới sẽ thuộc khu canh tác đang chọn.";
+  return <Modal animationType="slide" onRequestClose={onClose} visible={visible}><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>{title}</Text><View style={styles.modalIconButton} /></View><ScrollView contentContainerStyle={styles.modalContent}><View style={styles.formCard}><MessageCard compact kind="warning" message={helper} />{step === "farm" ? <FormInput label="Tên trang trại" onChangeText={(farmName) => onChange({ ...draft, farmName })} placeholder="Trang trại Minh Phát" value={draft.farmName} /> : null}{step === "zone" ? <FormInput label="Tên khu canh tác" onChangeText={(zoneName) => onChange({ ...draft, zoneName })} placeholder="Khu Ri6 A1" value={draft.zoneName} /> : null}{step === "season" ? <><InfoRow label="Trang trại" value={farms.find((farm) => farm.farmId === selection.farmId)?.label ?? selection.farmId} /><InfoRow label="Khu canh tác" value={zones.find((zone) => zone.zoneId === selection.zoneId)?.label ?? selection.zoneId} /><FormInput label="Tên mùa vụ" onChangeText={(seasonName) => onChange({ ...draft, seasonName })} placeholder="Vụ mùa 2026" value={draft.seasonName} /><FormInput label="Ngày bắt đầu (YYYY-MM-DD)" onChangeText={(startDate) => onChange({ ...draft, startDate })} value={draft.startDate} /><FormInput label="Cây trồng" onChangeText={(crop) => onChange({ ...draft, crop })} value={draft.crop} /><FormInput label="Giống" onChangeText={(variety) => onChange({ ...draft, variety })} placeholder="Ri6, Dona..." value={draft.variety} /></> : null}<Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Plus color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>{title}</Text></Pressable></View></ScrollView></SafeAreaView></Modal>;
 }
 
 function ActivityFormModal({ draft, inputs, onChange, onClose, onSubmit, plans, submitting, visible }: { draft: ActivityDraft; inputs: AgriculturalInput[]; onChange: (draft: ActivityDraft) => void; onClose: () => void; onSubmit: () => void; plans: CultivationPlan[]; submitting: boolean; visible: boolean }) {
-  return <Modal animationType="slide" onRequestClose={onClose} visible={visible}><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>Tạo công việc</Text><View style={styles.modalIconButton} /></View><ScrollView contentContainerStyle={styles.modalContent}>{!plans.length ? <EmptyState text="Chưa có kế hoạch mùa vụ thật trong ngữ cảnh đang chọn, nên chưa thể tạo công việc." /> : <View style={styles.formCard}><SelectorRow emptyText="Chưa có kế hoạch." label="Kế hoạch" onChange={(planId) => onChange({ ...draft, planId })} options={plans.map((plan) => ({ id: plan.id, label: plan.name }))} selectedId={draft.planId} /><SelectorRow emptyText="Không có loại công việc." label="Loại công việc" onChange={(activityType) => onChange({ ...draft, activityType: activityType as ActivityType })} options={activityTypes.map((type) => ({ id: type, label: activityTypeLabels[type] }))} selectedId={draft.activityType} /><FormInput label="Tên công việc" onChangeText={(title) => onChange({ ...draft, title })} value={draft.title} /><FormInput label="Mô tả" multiline onChangeText={(description) => onChange({ ...draft, description })} value={draft.description} /><FormInput label="Bắt đầu (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledStartAt) => onChange({ ...draft, scheduledStartAt })} placeholder="2026-08-12T07:30" value={draft.scheduledStartAt} /><FormInput label="Kết thúc (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledEndAt) => onChange({ ...draft, scheduledEndAt })} placeholder="2026-08-12T09:00" value={draft.scheduledEndAt} />{draft.activityType === "CHEMICAL_TREATMENT" ? <SelectorRow emptyText="Chưa tải được vật tư đã xác minh." label="Vật tư hóa chất" onChange={(inputId) => onChange({ ...draft, selectedInputIds: draft.selectedInputIds.includes(inputId) ? draft.selectedInputIds.filter((id) => id !== inputId) : [...draft.selectedInputIds, inputId] })} options={inputs.map((input) => ({ id: input.id, label: input.productName }))} selectedId={draft.selectedInputIds[0] ?? ""} /> : null}<Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Plus color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Tạo công việc trên backend</Text></Pressable></View>}</ScrollView></SafeAreaView></Modal>;
+  return <Modal animationType="slide" onRequestClose={onClose} visible={visible}><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>Tạo công việc</Text><View style={styles.modalIconButton} /></View><ScrollView contentContainerStyle={styles.modalContent}>{!plans.length ? <EmptyState text="Chưa có kế hoạch mùa vụ thật trong ngữ cảnh đang chọn, nên chưa thể tạo công việc." /> : <View style={styles.formCard}><SelectorRow emptyText="Chưa có kế hoạch." label="Kế hoạch" onChange={(planId) => onChange({ ...draft, planId })} options={plans.map((plan) => ({ id: plan.id, label: plan.name }))} selectedId={draft.planId} /><SelectorRow emptyText="Không có loại công việc." label="Loại công việc" onChange={(activityType) => onChange({ ...draft, activityType: activityType as ActivityType })} options={activityTypes.map((type) => ({ id: type, label: activityTypeLabels[type] }))} selectedId={draft.activityType} /><FormInput label="Tên công việc" onChangeText={(title) => onChange({ ...draft, title })} value={draft.title} /><FormInput label="Mô tả" multiline onChangeText={(description) => onChange({ ...draft, description })} value={draft.description} /><FormInput label="Bắt đầu (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledStartAt) => onChange({ ...draft, scheduledStartAt })} placeholder="2026-08-12T07:30" value={draft.scheduledStartAt} /><FormInput label="Kết thúc (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledEndAt) => onChange({ ...draft, scheduledEndAt })} placeholder="2026-08-12T09:00" value={draft.scheduledEndAt} />{draft.activityType === "CHEMICAL_TREATMENT" ? <SelectorRow emptyText="Chưa tải được vật tư đã xác minh." label="Vật tư hóa chất" onChange={(inputId) => onChange({ ...draft, selectedInputIds: draft.selectedInputIds.includes(inputId) ? draft.selectedInputIds.filter((id) => id !== inputId) : [...draft.selectedInputIds, inputId] })} options={inputs.map((input) => ({ id: input.id, label: input.productName }))} selectedId={draft.selectedInputIds[0] ?? ""} /> : null}<Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Plus color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Tạo công việc</Text></Pressable></View>}</ScrollView></SafeAreaView></Modal>;
 }
 
 function PlanFormModal({ draft, onChange, onClose, onSubmit, selection, submitting, visible }: { draft: PlanDraft; onChange: (draft: PlanDraft) => void; onClose: () => void; onSubmit: () => void; selection: CareFoundationSelection; submitting: boolean; visible: boolean }) {
-  return <Modal animationType="slide" onRequestClose={onClose} visible={visible}><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>Tạo kế hoạch</Text><View style={styles.modalIconButton} /></View><ScrollView contentContainerStyle={styles.modalContent}>{!selection.farmId || !selection.zoneId || !selection.seasonId ? <EmptyState text="Backend chưa có đủ farm/khu/season thật để tạo kế hoạch từ Mobile." /> : <View style={styles.formCard}><InfoRow label="Farm ID" value={selection.farmId} /><InfoRow label="Khu ID" value={selection.zoneId} /><InfoRow label="Season ID" value={selection.seasonId} /><FormInput label="Tên kế hoạch" onChangeText={(name) => onChange({ ...draft, name })} value={draft.name} /><FormInput label="Ngày bắt đầu (YYYY-MM-DD)" onChangeText={(startDate) => onChange({ ...draft, startDate })} placeholder="2026-08-12" value={draft.startDate} /><FormInput label="Ngày thu hoạch dự kiến" onChangeText={(expectedHarvestDate) => onChange({ ...draft, expectedHarvestDate })} placeholder="2026-12-20" value={draft.expectedHarvestDate} /><FormInput label="Thị trường mục tiêu" onChangeText={(targetMarketCodes) => onChange({ ...draft, targetMarketCodes })} value={draft.targetMarketCodes} /><Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Plus color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Tạo kế hoạch trên backend</Text></Pressable></View>}</ScrollView></SafeAreaView></Modal>;
+  return <Modal animationType="slide" onRequestClose={onClose} visible={visible}><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>Tạo kế hoạch</Text><View style={styles.modalIconButton} /></View><ScrollView contentContainerStyle={styles.modalContent}>{!selection.farmId || !selection.zoneId || !selection.seasonId ? <EmptyState text="Chưa có đủ trang trại, khu canh tác và mùa vụ để tạo kế hoạch." /> : <View style={styles.formCard}><InfoRow label="Farm ID" value={selection.farmId} /><InfoRow label="Khu ID" value={selection.zoneId} /><InfoRow label="Season ID" value={selection.seasonId} /><FormInput label="Tên kế hoạch" onChangeText={(name) => onChange({ ...draft, name })} value={draft.name} /><FormInput label="Ngày bắt đầu (YYYY-MM-DD)" onChangeText={(startDate) => onChange({ ...draft, startDate })} placeholder="2026-08-12" value={draft.startDate} /><FormInput label="Ngày thu hoạch dự kiến" onChangeText={(expectedHarvestDate) => onChange({ ...draft, expectedHarvestDate })} placeholder="2026-12-20" value={draft.expectedHarvestDate} /><FormInput label="Thị trường mục tiêu" onChangeText={(targetMarketCodes) => onChange({ ...draft, targetMarketCodes })} value={draft.targetMarketCodes} /><Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Plus color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Tạo kế hoạch</Text></Pressable></View>}</ScrollView></SafeAreaView></Modal>;
 }
 
 function SummaryCard({ label, value, warning }: { label: string; value: string; warning?: boolean }) {
@@ -884,7 +923,7 @@ function IconButton({ label, onPress }: { label: string; onPress: () => void }) 
 }
 
 function LoadingCard() {
-  return <View style={styles.loadingCard}><LoaderCircle color={durianTheme.colors.moss} size={24} /><Text style={styles.loadingText}>Đang tải dữ liệu thật từ backend...</Text></View>;
+  return <View style={styles.loadingCard}><LoaderCircle color={durianTheme.colors.moss} size={24} /><Text style={styles.loadingText}>Đang tải dữ liệu...</Text></View>;
 }
 
 function EmptyState({ text }: { text: string }) {

@@ -20,10 +20,8 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  useWindowDimensions,
   View,
 } from "react-native";
-import Svg, { Circle, Line, Polyline } from "react-native-svg";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { DurianScreenHeader } from "@/src/components/DurianScreenHeader";
@@ -49,12 +47,15 @@ import type {
 import { durianTheme } from "@/src/theme/durianTheme";
 
 import { iotApi } from "./iotApi";
+import { iotLifecycleApi, lifecycleMessage } from "./lifecycleApi";
+import { IotDeviceSettingsCard } from "./IotDeviceSettingsCard";
+import { SensorAnalytics } from "./SensorAnalytics";
+import { soilMoistureOf } from "./sensorSeries";
 import type { IotAlert, IotDevice, IotTelemetryReading, MutableIotDeviceStatus } from "./types";
 
-const HISTORY_LIMIT = 288;
 const DEVICE_STATUSES: MutableIotDeviceStatus[] = ["ACTIVE", "INACTIVE", "MAINTENANCE"];
 
-type MetricKey = "humidity" | "light" | "temperature";
+type MetricKey = "humidity" | "soil" | "temperature";
 type FoundationData = {
   activities: CultivationActivity[];
   authorizedFarms: AuthorizedFarm[];
@@ -84,23 +85,24 @@ const METRICS: Array<{
     unit: "%",
   },
   {
-    accent: durianTheme.colors.durianYellow,
+    accent: "#BFD9A8",
     icon: Gauge,
-    key: "light",
-    label: "Ánh sáng",
-    unit: "raw",
+    key: "soil",
+    label: "Độ ẩm đất",
+    unit: "%",
   },
 ];
 
 export function DurianClimateMonitorScreen() {
-  const { width } = useWindowDimensions();
   const [devices, setDevices] = useState<IotDevice[]>([]);
   const [alerts, setAlerts] = useState<IotAlert[]>([]);
+  const [alertsError, setAlertsError] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState("");
   const [latest, setLatest] = useState<IotTelemetryReading | null>(null);
-  const [history, setHistory] = useState<IotTelemetryReading[]>([]);
+  const [analyticsKey, setAnalyticsKey] = useState(0);
   const [foundation, setFoundation] = useState<FoundationData>({ activities: [], authorizedFarms: [], ownedFarms: [], plans: [] });
   const [registerDraft, setRegisterDraft] = useState({
+    claimCode: "",
     cultivationAreaId: "",
     deviceUid: "",
     farmId: "",
@@ -118,9 +120,9 @@ export function DurianClimateMonitorScreen() {
     status: "ACTIVE",
   });
   const [error, setError] = useState<string | null>(null);
+  // Only a user pull shows the spinner: on iOS a programmatic `refreshing` jumps the list back to the top.
   const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const chartWidth = Math.max(280, Math.min(420, width - 58));
 
   const selectedDevice = useMemo(
     () => devices.find((device) => device.id === selectedDeviceId) ?? devices[0] ?? null,
@@ -158,57 +160,55 @@ export function DurianClimateMonitorScreen() {
   }, [registerDraft.farmId]);
 
   const loadDevices = useCallback(async () => {
-    setRefreshing(true);
     setError(null);
     try {
       const response = await iotApi.listDevices();
-      const nextDevices = Array.isArray(response.devices) ? response.devices : [];
+      const nextDevices = Array.isArray(response?.devices) ? response.devices : [];
       setDevices(nextDevices);
       const nextDeviceId = nextDevices.some((device) => device.id === selectedDeviceId)
         ? selectedDeviceId
         : nextDevices[0]?.id ?? "";
       setSelectedDeviceId(nextDeviceId);
-      if (!nextDeviceId) {
-        setLatest(null);
-        setHistory([]);
-      }
+      if (!nextDeviceId) setLatest(null);
     } catch (loadError) {
       setError(messageFromError(loadError));
-    } finally {
-      setRefreshing(false);
     }
   }, [selectedDeviceId]);
 
   const loadAlerts = useCallback(async () => {
     try {
       const response = await iotApi.listAlerts("ALERTING");
+      if (!Array.isArray(response?.alerts)) {
+        throw new Error("Dữ liệu cảnh báo không hợp lệ. Vui lòng tải lại.");
+      }
       setAlerts(response.alerts);
-    } catch {
+      setAlertsError(null);
+    } catch (loadError) {
       setAlerts([]);
+      setAlertsError(messageFromError(loadError));
     }
   }, []);
 
   const loadTelemetry = useCallback(async (deviceId: string) => {
     if (!deviceId) return;
-    setRefreshing(true);
     setError(null);
     try {
-      const [latestResponse, historyResponse] = await Promise.all([
-        iotApi.latestTelemetry(deviceId),
-        iotApi.telemetryHistory(deviceId, { limit: HISTORY_LIMIT }),
-      ]);
-      setLatest(latestResponse.telemetry);
-      setHistory(historyResponse.telemetry);
+      const latestResponse = await iotApi.latestTelemetry(deviceId);
+      setLatest(latestResponse?.telemetry ?? null);
     } catch (loadError) {
       setError(messageFromError(loadError));
-    } finally {
-      setRefreshing(false);
     }
   }, []);
 
   const refresh = useCallback(async () => {
-    await Promise.all([loadDevices(), loadFoundation(), loadAlerts()]);
-    if (selectedDeviceId) await loadTelemetry(selectedDeviceId);
+    setRefreshing(true);
+    try {
+      await Promise.all([loadDevices(), loadFoundation(), loadAlerts()]);
+      if (selectedDeviceId) await loadTelemetry(selectedDeviceId);
+      setAnalyticsKey((key) => key + 1);
+    } finally {
+      setRefreshing(false);
+    }
   }, [loadAlerts, loadDevices, loadFoundation, loadTelemetry, selectedDeviceId]);
 
   useEffect(() => {
@@ -243,24 +243,30 @@ export function DurianClimateMonitorScreen() {
 
   async function submitRegisterDevice() {
     const farmId = selectedRegisterFarmId;
-    if (!registerDraft.deviceUid.trim() || !farmId) {
-      setError("Cần nhập UID thiết bị và chọn farm trước khi đăng ký.");
+    if (submitting) return;
+    if (!/^[A-Za-z0-9._:-]{3,150}$/.test(registerDraft.deviceUid.trim()) || !farmId) {
+      setError("Nhập mã thiết bị hợp lệ và chọn trang trại.");
+      return;
+    }
+    if (!/^[0-9A-Za-z]{5}-?[0-9A-Za-z]{5}$/.test(registerDraft.claimCode.trim())) {
+      setError("Mã kích hoạt gồm 10 ký tự, ví dụ ABCDE-12345.");
       return;
     }
     setSubmitting(true);
     setError(null);
     try {
-      const response = await iotApi.registerDevice({
+      const response = await iotLifecycleApi.claimDevice({
+        claimCode: registerDraft.claimCode.trim(),
         cultivationAreaId: registerDraft.cultivationAreaId || null,
         deviceUid: registerDraft.deviceUid.trim(),
         farmId,
         name: registerDraft.name.trim() || null,
       });
-      setRegisterDraft({ cultivationAreaId: "", deviceUid: "", farmId, name: "" });
+      setRegisterDraft({ claimCode: "", cultivationAreaId: "", deviceUid: "", farmId, name: "" });
       await loadDevices();
       setSelectedDeviceId(response.device.id);
     } catch (registerError) {
-      setError(messageFromError(registerError));
+      setError(lifecycleMessage(registerError, "Không thể kích hoạt thiết bị. Vui lòng thử lại."));
     } finally {
       setSubmitting(false);
     }
@@ -295,7 +301,6 @@ export function DurianClimateMonitorScreen() {
       await loadDevices();
       setSelectedDeviceId("");
       setLatest(null);
-      setHistory([]);
     } catch (deleteError) {
       setError(messageFromError(deleteError));
     } finally {
@@ -332,10 +337,10 @@ export function DurianClimateMonitorScreen() {
       >
         <View style={styles.headerBlock}>
           <DurianScreenHeader
-            eyebrow="SMARTFARM IOT · REAL API"
+            eyebrow="GIÁM SÁT VƯỜN"
             icon={Activity}
             title="Giám sát cảm biến IoT"
-            subtitle="Đọc danh sách thiết bị, latest telemetry và lịch sử raw qua gateway."
+            subtitle="Thiết bị và số liệu môi trường của vườn."
           />
           <View style={styles.toolbar}>
             <View style={styles.toolbarCopy}>
@@ -345,7 +350,7 @@ export function DurianClimateMonitorScreen() {
                   {selectedDevice ? selectedDevice.name : "Chưa có thiết bị"}
                 </Text>
                 <Text style={styles.liveMeta}>
-                  {latest?.receivedAt ? `Cập nhật ${formatDateTime(latest.receivedAt)}` : "Chưa có telemetry"}
+                  {latest?.receivedAt ? `Cập nhật ${formatDateTime(latest.receivedAt)}` : "Chưa có dữ liệu"}
                 </Text>
               </View>
             </View>
@@ -379,7 +384,7 @@ export function DurianClimateMonitorScreen() {
           />
         ) : (
           <EmptyCard
-            body="Không có device registry nào nằm trong farm/khu bạn được quyền xem. Telemetry raw vẫn có thể tồn tại, nhưng không được expose nếu thiếu mapping farm/area."
+            body="Chưa có thiết bị cảm biến nào được gắn với vườn của bạn."
             title="Chưa có thiết bị khả dụng"
           />
         )}
@@ -400,44 +405,28 @@ export function DurianClimateMonitorScreen() {
           submitting={submitting}
         />
 
-        <AlertListCard alerts={alerts} onAcknowledge={acknowledgeAlert} submitting={submitting} />
+        <AlertListCard alerts={alerts} error={alertsError} onAcknowledge={acknowledgeAlert} submitting={submitting} />
 
         <View style={styles.metricGrid}>
           {METRICS.map((metric) => (
             <MetricCard
               key={metric.key}
               metric={metric}
-              value={latest ? latest[metric.key] : null}
+              value={!latest ? null : metric.key === "soil" ? soilMoistureOf(latest) : latest[metric.key]}
             />
           ))}
         </View>
 
-        <View style={styles.chartCard}>
-          <SectionHeading
-            caption="Nguồn dữ liệu raw từ /api/iot/devices/{id}/telemetry"
-            title="Lịch sử nhiệt độ & độ ẩm"
-          />
-          {history.length > 1 ? (
-            <>
-              <View style={styles.legendRow}>
-                <Legend color={durianTheme.colors.durianYellow} label="Nhiệt độ" />
-                <Legend color="#72BFA9" label="Độ ẩm" />
-              </View>
-              <TelemetryLineChart chartWidth={chartWidth} series={history} />
-            </>
-          ) : (
-            <Text style={styles.emptyText}>
-              Chưa đủ dữ liệu lịch sử để vẽ chart. Mobile không dùng sample chart.
-            </Text>
-          )}
-        </View>
+        {selectedDevice ? <SensorAnalytics key={selectedDevice.id} deviceId={selectedDevice.id} refreshKey={analyticsKey} /> : null}
 
         {selectedDevice ? (
           <View style={styles.chartCard}>
-            <SectionHeading caption="Registry + latest reading" title="Trạng thái thiết bị" />
+            <SectionHeading title="Trạng thái thiết bị" />
             <DeviceDetail device={selectedDevice} latest={latest} />
           </View>
         ) : null}
+
+        {selectedDevice ? <IotDeviceSettingsCard key={selectedDevice.id} deviceId={selectedDevice.id} /> : null}
       </ScrollView>
     </SafeAreaView>
   );
@@ -457,7 +446,7 @@ function DeviceChip({
       <RadioTower color={active ? durianTheme.colors.white : durianTheme.colors.moss} size={18} />
       <Text style={[styles.deviceChipName, active && styles.deviceChipNameActive]}>{device.name}</Text>
       <Text style={[styles.deviceChipMeta, active && styles.deviceChipNameActive]}>
-        {device.connectivityStatus ?? "UNKNOWN"} · Farm {shortFoundationId(device.farmId)}
+        {connectivityLabel(device.connectivityStatus)} · Vườn {shortFoundationId(device.farmId)}
       </Text>
     </Pressable>
   );
@@ -465,20 +454,25 @@ function DeviceChip({
 
 function AlertListCard({
   alerts,
+  error,
   onAcknowledge,
   submitting,
 }: {
-  alerts: IotAlert[];
+  alerts?: IotAlert[] | null;
+  error?: string | null;
   onAcknowledge: (alertId: string) => void;
   submitting: boolean;
 }) {
+  const safeAlerts = Array.isArray(alerts) ? alerts : [];
   return (
     <View style={styles.chartCard}>
-      <SectionHeading caption="Nguồn thật từ /api/iot/alerts?status=ALERTING" title="Cảnh báo IoT" />
-      {alerts.length === 0 ? (
-        <Text style={styles.emptyText}>Không có alert IoT đang mở.</Text>
+      <SectionHeading caption="Cảnh báo đang mở từ thiết bị trong vườn" title="Cảnh báo IoT" />
+      {error ? (
+        <Text style={styles.errorText}>Không thể tải cảnh báo IoT: {error}</Text>
+      ) : safeAlerts.length === 0 ? (
+        <Text style={styles.emptyText}>Không có cảnh báo nào đang mở.</Text>
       ) : (
-        alerts.slice(0, 5).map((alert) => (
+        safeAlerts.slice(0, 5).map((alert) => (
           <View key={alert.id} style={styles.alertRow}>
             <View style={styles.alertIcon}>
               <Bell color={durianTheme.colors.warning} size={18} />
@@ -517,11 +511,11 @@ function DeviceManagementCard({
   editZones: CareZoneOption[];
   farms: CareFarmOption[];
   onChangeEdit: (draft: { cultivationAreaId: string; farmId: string; name: string; status: MutableIotDeviceStatus }) => void;
-  onChangeRegister: (draft: { cultivationAreaId: string; deviceUid: string; farmId: string; name: string }) => void;
+  onChangeRegister: (draft: { claimCode: string; cultivationAreaId: string; deviceUid: string; farmId: string; name: string }) => void;
   onDelete: () => void;
   onRegister: () => void;
   onUpdate: () => void;
-  registerDraft: { cultivationAreaId: string; deviceUid: string; farmId: string; name: string };
+  registerDraft: { claimCode: string; cultivationAreaId: string; deviceUid: string; farmId: string; name: string };
   registerFarmId: string;
   registerZones: CareZoneOption[];
   selectedDevice: IotDevice | null;
@@ -529,23 +523,28 @@ function DeviceManagementCard({
 }) {
   return (
     <View style={styles.chartCard}>
-      <SectionHeading
-        caption="Quản lý registry thật, yêu cầu quyền CONFIGURE_DEVICE từ Farm service."
-        title="Đăng ký & gán thiết bị"
-      />
+      <SectionHeading title="Thêm & gắn thiết bị" />
       {farms.length === 0 ? (
-        <Text style={styles.emptyText}>
-          Chưa có farm catalog khả dụng. Không thể đăng ký thiết bị nếu thiếu farmId thật.
-        </Text>
+        <Text style={styles.emptyText}>Chưa có trang trại để gắn thiết bị.</Text>
       ) : (
         <>
           <TextInput
             autoCapitalize="none"
             onChangeText={(deviceUid) => onChangeRegister({ ...registerDraft, deviceUid })}
-            placeholder="UID thiết bị, ví dụ esp32:north-01"
+            placeholder="Mã thiết bị, ví dụ esp32-01"
             placeholderTextColor={durianTheme.colors.muted}
             style={styles.input}
             value={registerDraft.deviceUid}
+          />
+          <TextInput
+            autoCapitalize="characters"
+            autoCorrect={false}
+            maxLength={11}
+            onChangeText={(claimCode) => onChangeRegister({ ...registerDraft, claimCode: claimCode.toUpperCase() })}
+            placeholder="Mã kích hoạt, ví dụ ABCDE-12345"
+            placeholderTextColor={durianTheme.colors.muted}
+            style={styles.input}
+            value={registerDraft.claimCode}
           />
           <TextInput
             onChangeText={(name) => onChangeRegister({ ...registerDraft, name })}
@@ -567,7 +566,7 @@ function DeviceManagementCard({
           />
           <Pressable disabled={submitting} onPress={onRegister} style={styles.primaryButton}>
             <Settings color={durianTheme.colors.white} size={17} />
-            <Text style={styles.primaryButtonText}>Đăng ký thiết bị</Text>
+            <Text style={styles.primaryButtonText}>Kích hoạt thiết bị</Text>
           </Pressable>
         </>
       )}
@@ -595,7 +594,7 @@ function DeviceManagementCard({
             onSelect={(cultivationAreaId) => onChangeEdit({ ...editDraft, cultivationAreaId })}
           />
           <OptionRow
-            options={DEVICE_STATUSES.map((status) => ({ id: status, label: status }))}
+            options={DEVICE_STATUSES.map((status) => ({ id: status, label: STATUS_LABELS[status] ?? status }))}
             selectedId={editDraft.status}
             onSelect={(status) => onChangeEdit({ ...editDraft, status: status as MutableIotDeviceStatus })}
           />
@@ -606,7 +605,7 @@ function DeviceManagementCard({
             </Pressable>
             <Pressable disabled={submitting} onPress={onDelete} style={styles.dangerButton}>
               <Trash2 color={durianTheme.colors.danger} size={16} />
-              <Text style={styles.dangerButtonText}>Xóa registry</Text>
+              <Text style={styles.dangerButtonText}>Xóa thiết bị</Text>
             </Pressable>
           </View>
         </View>
@@ -670,43 +669,6 @@ function MetricCard({
   );
 }
 
-function TelemetryLineChart({
-  chartWidth,
-  series,
-}: {
-  chartWidth: number;
-  series: IotTelemetryReading[];
-}) {
-  const chartHeight = 150;
-  const temperaturePoints = createPolylinePoints(series, chartWidth, chartHeight, "temperature");
-  const humidityPoints = createPolylinePoints(series, chartWidth, chartHeight, "humidity");
-  return (
-    <View style={styles.svgWrap}>
-      <Svg height={chartHeight} width="100%" viewBox={`0 0 ${chartWidth} ${chartHeight}`}>
-        <LineGrid chartHeight={chartHeight} chartWidth={chartWidth} />
-        <Polyline
-          fill="none"
-          points={temperaturePoints}
-          stroke={durianTheme.colors.durianYellow}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth="4"
-        />
-        <Polyline
-          fill="none"
-          points={humidityPoints}
-          stroke="#72BFA9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth="4"
-        />
-        <LatestPoint color={durianTheme.colors.durianYellow} points={temperaturePoints} />
-        <LatestPoint color="#72BFA9" points={humidityPoints} />
-      </Svg>
-    </View>
-  );
-}
-
 function DeviceDetail({
   device,
   latest,
@@ -716,15 +678,14 @@ function DeviceDetail({
 }) {
   return (
     <View style={styles.detailList}>
-      <DetailRow label="UID" value={device.deviceUid} />
-      <DetailRow label="Farm" value={device.farmId} />
-      <DetailRow label="Khu/plot" value={device.cultivationAreaId ?? "Không gắn khu"} />
-      <DetailRow label="Registry status" value={device.status} />
-      <DetailRow label="Connectivity" value={device.connectivityStatus ?? "UNKNOWN"} />
-      <DetailRow label="Telemetry state" value={device.telemetryState} />
-      <DetailRow label="Connectivity basis" value={device.connectivity?.basis ?? "Backend"} />
-      <DetailRow label="Measured at" value={latest?.measuredAt ? formatDateTime(latest.measuredAt) : "Chưa có"} />
-      <DetailRow label="Received at" value={latest?.receivedAt ? formatDateTime(latest.receivedAt) : "Chưa có"} />
+      <DetailRow label="Mã thiết bị" value={device.deviceUid} />
+      <DetailRow label="Trang trại" value={device.farmId} />
+      <DetailRow label="Khu canh tác" value={device.cultivationAreaId ?? "Không gắn khu"} />
+      <DetailRow label="Trạng thái" value={STATUS_LABELS[device.status] ?? device.status} />
+      <DetailRow label="Kết nối" value={connectivityLabel(device.connectivityStatus)} />
+      <DetailRow label="Dữ liệu" value={device.telemetryState === "HAS_TELEMETRY" ? "Đã có số đo" : "Chưa có số đo"} />
+      <DetailRow label="Thời điểm đo" value={latest?.measuredAt ? formatDateTime(latest.measuredAt) : "Chưa có"} />
+      <DetailRow label="Thời điểm nhận" value={latest?.receivedAt ? formatDateTime(latest.receivedAt) : "Chưa có"} />
     </View>
   );
 }
@@ -747,69 +708,13 @@ function EmptyCard({ body, title }: { body: string; title: string }) {
   );
 }
 
-function SectionHeading({ caption, title }: { caption: string; title: string }) {
+function SectionHeading({ caption, title }: { caption?: string; title: string }) {
   return (
     <View style={styles.sectionHeading}>
       <Text style={styles.sectionTitle}>{title}</Text>
-      <Text style={styles.sectionCaption}>{caption}</Text>
+      {caption ? <Text style={styles.sectionCaption}>{caption}</Text> : null}
     </View>
   );
-}
-
-function Legend({ color, label }: { color: string; label: string }) {
-  return (
-    <View style={styles.legendItem}>
-      <View style={[styles.legendDot, { backgroundColor: color }]} />
-      <Text style={styles.legendText}>{label}</Text>
-    </View>
-  );
-}
-
-function LineGrid({ chartHeight, chartWidth }: { chartHeight: number; chartWidth: number }) {
-  return (
-    <>
-      <Line stroke={durianTheme.colors.mossSoft} x1="12" x2={chartWidth - 12} y1="24" y2="24" />
-      <Line stroke={durianTheme.colors.mossSoft} x1="12" x2={chartWidth - 12} y1="70" y2="70" />
-      <Line
-        stroke={durianTheme.colors.mossSoft}
-        x1="12"
-        x2={chartWidth - 12}
-        y1={chartHeight - 24}
-        y2={chartHeight - 24}
-      />
-    </>
-  );
-}
-
-function LatestPoint({ color, points }: { color: string; points: string }) {
-  const latestPoint = points.split(" ").filter(Boolean).at(-1);
-  if (!latestPoint) return null;
-  const [cx, cy] = latestPoint.split(",");
-  return <Circle cx={cx} cy={cy} fill={color} r="5" />;
-}
-
-function createPolylinePoints(
-  series: IotTelemetryReading[],
-  width: number,
-  height: number,
-  field: "humidity" | "temperature",
-) {
-  const values = series.map((item) => item[field]).filter((value): value is number => value !== null);
-  if (values.length === 0) return "";
-  const minimum = Math.min(...values);
-  const maximum = Math.max(...values);
-  const span = Math.max(1, maximum - minimum);
-  return series
-    .map((item, index) => {
-      const value = item[field];
-      if (value === null) return "";
-      const x = 14 + index * ((width - 28) / Math.max(1, series.length - 1));
-      const normalized = (value - minimum) / span;
-      const y = height - 20 - normalized * (height - 40);
-      return `${x},${Math.max(18, Math.min(height - 18, y))}`;
-    })
-    .filter(Boolean)
-    .join(" ");
 }
 
 function formatMetricValue(value: number | null) {
@@ -827,6 +732,16 @@ function formatDateTime(value: string) {
     month: "2-digit",
     year: "numeric",
   }).format(date);
+}
+
+const STATUS_LABELS: Record<string, string> = { ACTIVE: "Hoạt động", INACTIVE: "Tạm ngưng", MAINTENANCE: "Bảo trì" };
+
+const CONNECTION_LABELS: Record<string, string> = {
+  ONLINE: "Đang kết nối", STALE: "Dữ liệu đã cũ", OFFLINE: "Mất kết nối", INACTIVE: "Ngừng hoạt động", MAINTENANCE: "Đang bảo trì",
+};
+
+function connectivityLabel(status: string | null | undefined) {
+  return CONNECTION_LABELS[status ?? ""] ?? "Chưa rõ kết nối";
 }
 
 function messageFromError(error: unknown) {
