@@ -18,6 +18,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -38,6 +39,7 @@ import {
   type CameraDevice,
 } from "@/src/lib/iotApi";
 import { CAMERA_TONE_COLORS, cameraStatusView } from "./cameraStatus";
+import { MAX_SCHEDULE_SLOTS, cronToTime, isDaylight, normalizeTime, schedulePayload, slotTimes } from "./schedule";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -45,16 +47,6 @@ const PREVIEW_POLL = 8_000;
 // Live view: the camera streams while the session is renewed; the newest frame is fetched this often.
 const LIVE_FRAME_POLL = 350;
 const LIVE_LOAD_TIMEOUT = 5_000;  // a frame request that never settles must not freeze the live view
-
-// Auto-capture slots: same fixed daily times as the Web camera page.
-const TIME_SLOTS = [
-  { cron: "0 6 * * *",  label: "06:00" },
-  { cron: "0 8 * * *",  label: "08:00" },
-  { cron: "0 10 * * *", label: "10:00" },
-  { cron: "0 12 * * *", label: "12:00" },
-  { cron: "0 14 * * *", label: "14:00" },
-  { cron: "0 16 * * *", label: "16:00" },
-];
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleString("vi-VN", {
@@ -83,10 +75,12 @@ function PhotoModal({ capture, onClose }: { capture: CameraCapture | null; onClo
   );
 }
 
-// Auto-capture schedule (no AI diagnosis on mobile): pick daily slots, save to the gateway.
+// Auto-capture schedule (no AI diagnosis on mobile): preset or farmer-chosen daily times ("HH:MM").
 function ScheduleCard({ deviceId }: { deviceId: string }) {
   const [enabled, setEnabled]   = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [extraTimes, setExtraTimes] = useState<string[]>([]);
+  const [newTime, setNewTime]   = useState("");
   const [loading, setLoading]   = useState(true);
   const [saving, setSaving]     = useState(false);
   const [saved, setSaved]       = useState(false);
@@ -99,9 +93,11 @@ function ScheduleCard({ deviceId }: { deviceId: string }) {
     setLoading(true);
     try {
       const res = await getCameraSchedule(deviceId);
-      const active = new Set(res.schedules.filter(s => s.enabled).map(s => s.cron_expression));
-      setSelected(active);
-      setEnabled(active.size > 0);
+      const active = res.schedules.filter(s => s.enabled).map(s => cronToTime(s.cron_expression))
+        .filter((time): time is string => time !== null);
+      setExtraTimes(active);
+      setSelected(new Set(active));
+      setEnabled(active.length > 0);
       setLoaded(true);
       setError(null);
     } catch {
@@ -115,22 +111,30 @@ function ScheduleCard({ deviceId }: { deviceId: string }) {
   const toggleEnabled = () => {
     const next = !enabled;
     setEnabled(next);
-    // First time on with nothing picked: pre-select every slot, like the Web page.
-    if (next && selected.size === 0) setSelected(new Set(TIME_SLOTS.map(t => t.cron)));
+    // First time on with nothing picked: morning, noon and afternoon, like the Web page.
+    if (next && selected.size === 0) setSelected(new Set(["06:00", "12:00", "16:00"]));
   };
-  const toggleSlot = (cron: string) => setSelected(prev => {
+  const toggleSlot = (time: string) => setSelected(prev => {
     const next = new Set(prev);
-    if (next.has(cron)) next.delete(cron); else next.add(cron);
+    if (next.has(time)) next.delete(time); else next.add(time);
     return next;
   });
+  const addTime = () => {
+    const time = normalizeTime(newTime);
+    if (!time) { setError("Nhập giờ dạng HH:MM, ví dụ 07:30."); return; }
+    if (!selected.has(time) && selected.size >= MAX_SCHEDULE_SLOTS) { setError(`Tối đa ${MAX_SCHEDULE_SLOTS} lần chụp mỗi ngày.`); return; }
+    setError(null);
+    setExtraTimes(prev => [...new Set([...prev, time])]);
+    setSelected(prev => new Set([...prev, time]));
+    setNewTime("");
+  };
 
   const save = async () => {
+    if (!loaded) return;
     setSaving(true);
     setError(null);
     try {
-      const payload = enabled
-        ? TIME_SLOTS.filter(t => selected.has(t.cron)).map(t => ({ cron_expression: t.cron, label: t.label, enabled: true }))
-        : [];
+      const payload = enabled ? schedulePayload(selected) : [];
       await updateCameraSchedule(deviceId, payload);
       setSaved(true);
       setTimeout(() => setSaved(false), 3_000);
@@ -142,7 +146,8 @@ function ScheduleCard({ deviceId }: { deviceId: string }) {
     }
   };
 
-  const chosen = TIME_SLOTS.filter(t => selected.has(t.cron)).map(t => t.label);
+  const chosen = [...selected].sort();
+  const allTimes = slotTimes(extraTimes);
   return (
     <View style={styles.previewCard}>
       <View style={styles.scheduleHeader}>
@@ -169,20 +174,40 @@ function ScheduleCard({ deviceId }: { deviceId: string }) {
       ) : (
         <>
           <Text style={styles.scheduleHint}>
-            {enabled ? "Chọn giờ camera tự chụp mỗi ngày:" : "Đang tắt — camera chỉ chụp khi bạn bấm “Chụp hình ngay”."}
+            {enabled ? "Chọn giờ camera tự chụp mỗi ngày, hoặc thêm giờ riêng:" : "Đang tắt — camera chỉ chụp khi bạn bấm “Chụp hình ngay”."}
           </Text>
           {enabled && (
             <View style={styles.slotGrid}>
-              {TIME_SLOTS.map(t => {
-                const active = selected.has(t.cron);
+              {allTimes.map(time => {
+                const active = selected.has(time);
                 return (
-                  <Pressable key={t.cron} onPress={() => toggleSlot(t.cron)}
+                  <Pressable key={time} onPress={() => toggleSlot(time)}
                     accessibilityRole="checkbox" accessibilityState={{ checked: active }}
                     style={[styles.slot, active && styles.slotActive]}>
-                    <Text style={[styles.slotText, active && styles.slotTextActive]}>{t.label}</Text>
+                    <Text style={[styles.slotText, active && styles.slotTextActive]}>{time}</Text>
+                    {!isDaylight(time) ? <Text style={[styles.slotNote, active && styles.slotTextActive]}>thiếu sáng</Text> : null}
                   </Pressable>
                 );
               })}
+            </View>
+          )}
+          {enabled && (
+            <View style={styles.addTimeRow}>
+              <TextInput
+                accessibilityLabel="Thêm giờ chụp"
+                value={newTime}
+                onChangeText={setNewTime}
+                placeholder="Thêm giờ, ví dụ 07:30"
+                placeholderTextColor={durianTheme.colors.muted}
+                keyboardType="numbers-and-punctuation"
+                maxLength={5}
+                onSubmitEditing={addTime}
+                style={styles.addTimeInput}
+              />
+              <Pressable onPress={addTime} disabled={!newTime.trim()} accessibilityRole="button"
+                style={[styles.addTimeBtn, !newTime.trim() && styles.disabled]}>
+                <Text style={styles.addTimeBtnText}>Thêm giờ</Text>
+              </Pressable>
             </View>
           )}
           {enabled && selected.size === 0 && <Text style={styles.errorText}>Chọn ít nhất một khung giờ.</Text>}
@@ -568,6 +593,11 @@ const styles = StyleSheet.create({
   slotActive:      { backgroundColor: durianTheme.colors.moss, borderColor: durianTheme.colors.moss },
   slotText:        { color: durianTheme.colors.ink, fontSize: 13, fontWeight: "800" },
   slotTextActive:  { color: "#fff" },
+  slotNote:        { color: durianTheme.colors.warning, fontSize: 9, fontWeight: "700" },
+  addTimeRow:      { flexDirection: "row", gap: 8 },
+  addTimeInput:    { borderColor: "#ECE8D8", borderRadius: 12, borderWidth: 1, color: durianTheme.colors.ink, flex: 1, fontSize: 14, paddingHorizontal: 12, paddingVertical: 9 },
+  addTimeBtn:      { alignItems: "center", borderColor: durianTheme.colors.moss, borderRadius: 12, borderWidth: 1, justifyContent: "center", paddingHorizontal: 14 },
+  addTimeBtnText:  { color: durianTheme.colors.moss, fontSize: 13, fontWeight: "800" },
   switchTrack:     { backgroundColor: "#d6d3c4", borderRadius: 14, height: 28, justifyContent: "center", padding: 3, width: 50 },
   switchTrackOn:   { backgroundColor: durianTheme.colors.moss },
   switchThumb:     { backgroundColor: "#fff", borderRadius: 11, height: 22, width: 22 },

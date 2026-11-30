@@ -8,7 +8,7 @@ export type SensorChartMode = "line" | "area" | "bar";
 export const SENSOR_RANGE_OPTIONS: Array<{ key: SensorTimeRange; label: string; bucketed: boolean }> = [
   { key: "today", label: "Hôm nay", bucketed: false },
   { key: "24h", label: "24 giờ qua", bucketed: false },
-  { key: "7d", label: "7 ngày qua", bucketed: false },
+  { key: "7d", label: "7 ngày qua", bucketed: true },
   // Long ranges exceed the raw-row cap, so they read server-side time buckets.
   { key: "month", label: "Theo tháng", bucketed: true },
   { key: "season", label: "Toàn vụ mùa", bucketed: true },
@@ -34,6 +34,8 @@ export type SensorChartPoint = {
   soilMoisture: number | null;
   syntheticAirHumidity: number | null;
   syntheticCount: number;
+  /** Labelled simulated soil moisture, drawn as its own dashed series. */
+  syntheticSoilMoisture: number | null;
   syntheticTemperature: number | null;
   temperature: number | null;
 };
@@ -158,7 +160,8 @@ export function seriesFromReadings(readings: IotTelemetryReading[], incomplete =
       at: reading.measuredAt!,
       airHumidity: synthetic ? null : humidity,
       measuredCount: synthetic ? 0 : 1,
-      soilMoisture: soilMoistureOf(reading),
+      soilMoisture: synthetic ? null : soilMoistureOf(reading),
+      syntheticSoilMoisture: synthetic ? soilMoistureOf(reading) : null,
       syntheticAirHumidity: synthetic ? humidity : null,
       syntheticCount: synthetic ? 1 : 0,
       syntheticTemperature: synthetic ? reading.temperature : null,
@@ -186,6 +189,7 @@ export function seriesFromBuckets(buckets: IotTelemetryBucket[], bucketSeconds: 
       point.syntheticCount += bucket.count;
       point.syntheticTemperature = bucket.temperature;
       point.syntheticAirHumidity = bucket.humidity;
+      point.syntheticSoilMoisture = bucket.soilMoisture;
     } else {
       point.measuredCount += bucket.count;
       point.temperature = bucket.temperature;
@@ -209,6 +213,6 @@ export function seriesFromBuckets(buckets: IotTelemetryBucket[], bucketSeconds: 
 function emptyPoint(at: string): SensorChartPoint {
   return {
     at, airHumidity: null, measuredCount: 0, soilMoisture: null,
-    syntheticAirHumidity: null, syntheticCount: 0, syntheticTemperature: null, temperature: null,
+    syntheticAirHumidity: null, syntheticCount: 0, syntheticSoilMoisture: null, syntheticTemperature: null, temperature: null,
   };
 }

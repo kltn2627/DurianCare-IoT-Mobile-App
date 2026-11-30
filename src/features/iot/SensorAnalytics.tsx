@@ -137,7 +137,11 @@ export function SensorAnalytics({ deviceId, refreshKey }: { deviceId: string; re
       { key: "syntheticAirHumidity", color: COLORS.synHumidity, dashed: true, label: "Độ ẩm KK (mô phỏng)" },
     ] as ChartSeries[] : []),
   ];
-  const soilSeries: ChartSeries[] = [{ key: "soilMoisture", color: COLORS.soil, fill: "#dceadd", label: "Độ ẩm đất %" }];
+  const hasSyntheticSoil = points.some((point) => point.syntheticSoilMoisture !== null);
+  const soilSeries: ChartSeries[] = [
+    { key: "soilMoisture", color: COLORS.soil, fill: "#dceadd", label: "Độ ẩm đất %" },
+    ...(hasSyntheticSoil ? [{ key: "syntheticSoilMoisture", color: COLORS.synHumidity, dashed: true, label: "Độ ẩm đất (mô phỏng)" }] as ChartSeries[] : []),
+  ];
   const status = [
     { color: COLORS.optimal, label: "Tối ưu (60–85%)", value: season.statusCounts.OPTIMAL },
     { color: COLORS.dry, label: "Khô (<60%)", value: season.statusCounts.DRY_WARNING },
