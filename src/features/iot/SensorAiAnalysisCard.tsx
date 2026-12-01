@@ -59,9 +59,12 @@ export function SensorAiAnalysisCard({ series, rangeLabel, deviceName }: {
           {result.findings.map((item) => <Text key={item} style={styles.item}>• {item}</Text>)}
           <Text style={styles.section}>Khuyến nghị</Text>
           {result.recommendations.map((item) => <Text key={item} style={styles.item}>• {item}</Text>)}
+          {result.sources?.length
+            ? <Text style={styles.footer}>Tài liệu tham khảo: {result.sources.map((source) => source.replace(/\.(md|pdf|docx|txt)$/i, "")).join(", ")}</Text>
+            : null}
           <Text style={styles.footer}>
             {result.generatedBy === "gemini" ? "Phân tích bởi Gemini" : "Phân tích theo ngưỡng canh tác"}
-            {series.syntheticCount > 0 ? " · có dữ liệu mô phỏng, đã tách khỏi số đo cảm biến" : ""}
+            {series.syntheticCount > 0 ? " · bao gồm dữ liệu bổ sung" : ""}
           </Text>
         </View>
       ) : null}

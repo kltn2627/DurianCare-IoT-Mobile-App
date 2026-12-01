@@ -32,6 +32,8 @@ export type SensorAnalysis = {
   findings: string[];
   recommendations: string[];
   generatedBy: "gemini" | "rules";
+  /** Knowledge-base documents the AI grounded its advice on. */
+  sources?: string[];
 };
 
 const round1 = (value: number) => Math.round(value * 10) / 10;

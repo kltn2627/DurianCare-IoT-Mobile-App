@@ -127,21 +127,20 @@ export function SensorAnalytics({ deviceId, deviceName, refreshKey }: { deviceId
     return () => clearInterval(timer);
   }, [load]));
 
-  const points = history.points;
-  const hasSynthetic = points.some((point) => point.syntheticCount > 0);
+  // One line per metric: a measured value wins; supplementary values fill the slots the device missed.
+  const points = useMemo(() => history.points.map((point) => ({
+    ...point,
+    temperature: point.temperature ?? point.syntheticTemperature,
+    airHumidity: point.airHumidity ?? point.syntheticAirHumidity,
+    soilMoisture: point.soilMoisture ?? point.syntheticSoilMoisture,
+  })), [history.points]);
   const labels = points.map((point) => formatTimeLabel(point.at, range, history.bucketSeconds));
   const climateSeries: ChartSeries[] = [
     { key: "temperature", color: COLORS.temperature, fill: "#fbf5d8", label: "Nhiệt độ °C" },
     { key: "airHumidity", color: COLORS.humidity, fill: "#dceadd", label: "Độ ẩm KK %" },
-    ...(hasSynthetic ? [
-      { key: "syntheticTemperature", color: COLORS.synTemperature, dashed: true, label: "Nhiệt độ (mô phỏng)" },
-      { key: "syntheticAirHumidity", color: COLORS.synHumidity, dashed: true, label: "Độ ẩm KK (mô phỏng)" },
-    ] as ChartSeries[] : []),
   ];
-  const hasSyntheticSoil = points.some((point) => point.syntheticSoilMoisture !== null);
   const soilSeries: ChartSeries[] = [
     { key: "soilMoisture", color: COLORS.soil, fill: "#dceadd", label: "Độ ẩm đất %" },
-    ...(hasSyntheticSoil ? [{ key: "syntheticSoilMoisture", color: COLORS.synHumidity, dashed: true, label: "Độ ẩm đất (mô phỏng)" }] as ChartSeries[] : []),
   ];
   const status = [
     { color: COLORS.optimal, label: "Tối ưu (60–85%)", value: season.statusCounts.OPTIMAL },
@@ -216,16 +215,13 @@ export function SensorAnalytics({ deviceId, deviceName, refreshKey }: { deviceId
       <View style={styles.card}>
         <Text style={styles.cardTitle}>TÓM TẮT DỮ LIỆU ĐANG XEM</Text>
         <SummaryRow label="Số mẫu trong khoảng" value={`${history.sampleCount}`} />
-        {history.syntheticCount > 0 ? <SummaryRow label="Trong đó dữ liệu mô phỏng" value={`${history.syntheticCount} mẫu`} /> : null}
+        {history.syntheticCount > 0 ? <SummaryRow label="Trong đó dữ liệu bổ sung" value={`${history.syntheticCount} mẫu`} /> : null}
         {history.resolution === "bucketed" && history.bucketSeconds
           ? <SummaryRow label="Điểm trên biểu đồ" value={`${points.length} (TB mỗi ${bucketLabel(history.bucketSeconds)})`} />
           : points.length < history.sampleCount ? <SummaryRow label="Điểm đại diện trên biểu đồ" value={`${points.length}`} /> : null}
         <SummaryRow label="Mẫu từ tháng 6/2026" value={`${season.sampleCount} mẫu`} />
         {history.incomplete || season.incomplete
           ? <Text style={styles.note}>Lịch sử bị giới hạn ở {HISTORY_PAGE_LIMIT} mẫu; biểu đồ chỉ tính các mẫu đã tải.</Text>
-          : null}
-        {hasSynthetic
-          ? <Text style={styles.note}>Đường nét đứt là dữ liệu mô phỏng để lấp khoảng trống lịch sử, không phải số đo từ cảm biến.</Text>
           : null}
       </View>
     </View>
