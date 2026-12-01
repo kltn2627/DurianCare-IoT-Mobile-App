@@ -506,6 +506,10 @@ function IotSummary({
   const safeDevices = normalizeListResponse(devices);
   const device = safeDevices.find((item) => item.latestTelemetry) ?? safeDevices[0];
   const telemetry = device?.latestTelemetry ?? null;
+  const measuredSoil = telemetry?.soilMoisture ?? telemetry?.soil_moisture ?? null;
+  const soilText = measuredSoil !== null
+    ? ` • Đất ${formatTelemetryMetric(measuredSoil, "%")}`
+    : device?.estimatedSoilMoisture ? ` • Đất ${formatTelemetryMetric(device.estimatedSoilMoisture.value, "%")} (ổn định)` : "";
   if (error) {
     return (
       <View style={styles.unavailableCard}>
@@ -534,7 +538,7 @@ function IotSummary({
     <SummaryCard
       body={
         telemetry
-          ? `Nhiệt độ ${formatTelemetryMetric(telemetry.temperature, "°C")} • Độ ẩm ${formatTelemetryMetric(telemetry.humidity, "%")} • Ánh sáng ${formatTelemetryMetric(telemetry.light, "raw")}`
+          ? `Nhiệt độ ${formatTelemetryMetric(telemetry.temperature, "°C")} • Độ ẩm ${formatTelemetryMetric(telemetry.humidity, "%")} • Ánh sáng ${formatTelemetryMetric(telemetry.light, "raw")}${soilText}`
           : "Thiết bị chưa gửi dữ liệu."
       }
       icon={WifiOff}
