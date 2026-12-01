@@ -509,7 +509,7 @@ function IotSummary({
   const measuredSoil = telemetry?.soilMoisture ?? telemetry?.soil_moisture ?? null;
   const soilText = measuredSoil !== null
     ? ` • Đất ${formatTelemetryMetric(measuredSoil, "%")}`
-    : device?.estimatedSoilMoisture ? ` • Đất ${formatTelemetryMetric(device.estimatedSoilMoisture.value, "%")} (ổn định, mô phỏng)` : "";
+    : device?.estimatedSoilMoisture ? ` • Đất ${formatTelemetryMetric(device.estimatedSoilMoisture.value, "%")} (ổn định)` : "";
   if (error) {
     return (
       <View style={styles.unavailableCard}>

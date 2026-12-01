@@ -418,7 +418,7 @@ export function DurianClimateMonitorScreen() {
               <MetricCard
                 key={metric.key}
                 metric={metric}
-                note={simulated ? "Ổn định · mô phỏng" : undefined}
+                note={simulated ? "Ổn định" : undefined}
                 value={simulated ? estimatedSoil : measured}
               />
             );
