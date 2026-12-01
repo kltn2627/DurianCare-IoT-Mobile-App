@@ -10,6 +10,7 @@ import { durianTheme } from "@/src/theme/durianTheme";
 import { AuthApiError } from "@/src/features/auth/authApi";
 
 import { iotApi } from "./iotApi";
+import { SensorAiAnalysisCard } from "./SensorAiAnalysisCard";
 import {
   EMPTY_SERIES,
   HISTORY_PAGE_LIMIT,
@@ -80,7 +81,7 @@ async function loadBuckets(deviceId: string, query: { from: string; to: string }
   }
 }
 
-export function SensorAnalytics({ deviceId, refreshKey }: { deviceId: string; refreshKey: number }) {
+export function SensorAnalytics({ deviceId, deviceName, refreshKey }: { deviceId: string; deviceName?: string; refreshKey: number }) {
   const [range, setRange] = useState<SensorTimeRange>("24h");
   const [month, setMonth] = useState(() => currentMonthKey());
   const [climateMode, setClimateMode] = useState<SensorChartMode>("area");
@@ -187,6 +188,13 @@ export function SensorAnalytics({ deviceId, refreshKey }: { deviceId: string; re
           )}
         </ChartBody>
       </View>
+
+      <SensorAiAnalysisCard
+        series={history}
+        deviceName={deviceName ?? null}
+        rangeLabel={range === "month"
+          ? monthOptions.find((option) => option.key === month)?.label ?? "Theo tháng"
+          : SENSOR_RANGE_OPTIONS.find((option) => option.key === range)?.label ?? "Kỳ đang xem"} />
 
       <View style={styles.card}>
         <Text style={styles.cardTitle}>PHÂN BỔ TRẠNG THÁI ĐỘ ẨM ĐẤT (TOÀN VỤ)</Text>

@@ -99,6 +99,7 @@ export function DurianClimateMonitorScreen() {
   const [alertsError, setAlertsError] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState("");
   const [latest, setLatest] = useState<IotTelemetryReading | null>(null);
+  const [estimatedSoil, setEstimatedSoil] = useState<number | null>(null);
   const [analyticsKey, setAnalyticsKey] = useState(0);
   const [foundation, setFoundation] = useState<FoundationData>({ activities: [], authorizedFarms: [], ownedFarms: [], plans: [] });
   const [registerDraft, setRegisterDraft] = useState({
@@ -195,6 +196,7 @@ export function DurianClimateMonitorScreen() {
     try {
       const latestResponse = await iotApi.latestTelemetry(deviceId);
       setLatest(latestResponse?.telemetry ?? null);
+      setEstimatedSoil(latestResponse?.latestByMetric?.soilMoistureEstimated?.value ?? null);
     } catch (loadError) {
       setError(messageFromError(loadError));
     }
@@ -408,16 +410,22 @@ export function DurianClimateMonitorScreen() {
         <AlertListCard alerts={alerts} error={alertsError} onAcknowledge={acknowledgeAlert} submitting={submitting} />
 
         <View style={styles.metricGrid}>
-          {METRICS.map((metric) => (
-            <MetricCard
-              key={metric.key}
-              metric={metric}
-              value={!latest ? null : metric.key === "soil" ? soilMoistureOf(latest) : latest[metric.key]}
-            />
-          ))}
+          {METRICS.map((metric) => {
+            const measured = !latest ? null : metric.key === "soil" ? soilMoistureOf(latest) : latest[metric.key];
+            // Probe gave no valid soil value: show the labelled simulated value the backend keeps current.
+            const simulated = metric.key === "soil" && measured === null && estimatedSoil !== null;
+            return (
+              <MetricCard
+                key={metric.key}
+                metric={metric}
+                note={simulated ? "Ổn định · mô phỏng" : undefined}
+                value={simulated ? estimatedSoil : measured}
+              />
+            );
+          })}
         </View>
 
-        {selectedDevice ? <SensorAnalytics key={selectedDevice.id} deviceId={selectedDevice.id} refreshKey={analyticsKey} /> : null}
+        {selectedDevice ? <SensorAnalytics key={selectedDevice.id} deviceId={selectedDevice.id} deviceName={selectedDevice.name} refreshKey={analyticsKey} /> : null}
 
         {selectedDevice ? (
           <View style={styles.chartCard}>
@@ -649,9 +657,11 @@ function OptionRow({
 
 function MetricCard({
   metric,
+  note,
   value,
 }: {
   metric: (typeof METRICS)[number];
+  note?: string;
   value: number | null;
 }) {
   const Icon = metric.icon;
@@ -665,6 +675,7 @@ function MetricCard({
         <Text style={styles.metricUnit}>{value === null ? "" : ` ${metric.unit}`}</Text>
       </Text>
       <Text style={styles.metricLabel}>{metric.label}</Text>
+      {note ? <Text style={styles.metricNote}>{note}</Text> : null}
     </View>
   );
 }
@@ -749,6 +760,7 @@ function messageFromError(error: unknown) {
 }
 
 const styles = StyleSheet.create({
+  metricNote: { color: "#4b9666", fontSize: 11, fontWeight: "700", marginTop: 2 },
   alertAckButton: {
     alignItems: "center",
     backgroundColor: "#F4F3EC",
