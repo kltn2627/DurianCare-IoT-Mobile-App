@@ -9,7 +9,8 @@ import {
   type IotAlertRule, type IotDefaultRule, type IotDeviceConfig, type IotDeviceDetail, type IotMetric, type IotSeverity,
 } from "./lifecycleApi";
 
-const METRICS: IotMetric[] = ["TEMPERATURE", "HUMIDITY", "SOIL_MOISTURE", "LIGHT"];
+// The sensor station has no light sensor, so light is not configurable.
+const METRICS: IotMetric[] = ["TEMPERATURE", "HUMIDITY", "SOIL_MOISTURE"];
 const UNITS: Record<IotMetric, string> = { TEMPERATURE: "°C", HUMIDITY: "%", SOIL_MOISTURE: "%", LIGHT: "" };
 
 function when(value: string | null | undefined) {
