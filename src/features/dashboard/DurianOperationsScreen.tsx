@@ -538,7 +538,7 @@ function IotSummary({
     <SummaryCard
       body={
         telemetry
-          ? `Nhiệt độ ${formatTelemetryMetric(telemetry.temperature, "°C")} • Độ ẩm ${formatTelemetryMetric(telemetry.humidity, "%")} • Ánh sáng ${formatTelemetryMetric(telemetry.light, "raw")}${soilText}`
+          ? `Nhiệt độ ${formatTelemetryMetric(telemetry.temperature, "°C")} • Độ ẩm ${formatTelemetryMetric(telemetry.humidity, "%")}${soilText}`
           : "Thiết bị chưa gửi dữ liệu."
       }
       icon={WifiOff}
