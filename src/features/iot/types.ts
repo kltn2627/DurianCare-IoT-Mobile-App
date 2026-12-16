@@ -18,6 +18,7 @@ export type IotTelemetryReading = {
   soilMoisture?: number | null;
   soil_moisture?: number | null;
   soilStatus?: string | null;
+  soilRaw?: number | null;
   /** DEVICE = measured; SYNTHETIC_BACKFILL = labelled simulated history. */
   source?: "DEVICE" | "SYNTHETIC_BACKFILL" | string;
   status?: "DRY_WARNING" | "OPTIMAL" | "WET_WARNING" | null;
@@ -31,6 +32,8 @@ export type IotTelemetryBucket = {
   humidity: number | null;
   light: number | null;
   soilMoisture: number | null;
+  /** Average raw signal while the probe has no calibration. */
+  soilRaw?: number | null;
   soilStatusCounts: { DRY_WARNING: number; OPTIMAL: number; WET_WARNING: number };
   source: "DEVICE" | "SYNTHETIC_BACKFILL" | string;
   temperature: number | null;
