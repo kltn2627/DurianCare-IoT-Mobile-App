@@ -51,6 +51,7 @@ import { iotLifecycleApi, lifecycleMessage } from "./lifecycleApi";
 import { IotDeviceSettingsCard } from "./IotDeviceSettingsCard";
 import { SensorAnalytics } from "./SensorAnalytics";
 import { soilMoistureOf } from "./sensorSeries";
+import { approximateSoilNote } from "./soil";
 import type { IotAlert, IotDevice, IotTelemetryReading, MutableIotDeviceStatus } from "./types";
 
 const DEVICE_STATUSES: MutableIotDeviceStatus[] = ["ACTIVE", "INACTIVE", "MAINTENANCE"];
@@ -418,7 +419,7 @@ export function DurianClimateMonitorScreen() {
               <MetricCard
                 key={metric.key}
                 metric={metric}
-                note={simulated ? "Ổn định" : undefined}
+                note={simulated ? "Mô phỏng" : metric.key === "soil" && measured !== null && latest?.soilStatus === "UNCALIBRATED" ? approximateSoilNote(measured) : undefined}
                 value={simulated ? estimatedSoil : measured}
               />
             );

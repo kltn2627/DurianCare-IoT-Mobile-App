@@ -1,5 +1,6 @@
 // Time ranges and chart series for the sensor dashboard. Same rules as the Web client
 // (`src/lib/iot/ranges.ts` and `series.ts`), so both apps show the same numbers.
+import { approximateSoilPercent } from "./soil";
 import type { IotTelemetryBucket, IotTelemetryReading } from "./types";
 
 export type SensorTimeRange = "today" | "24h" | "7d" | "month" | "season";
@@ -133,7 +134,8 @@ export function isSynthetic(reading: Pick<IotTelemetryReading, "source"> | null 
 }
 
 export function soilMoistureOf(reading: IotTelemetryReading | null | undefined) {
-  return reading?.soilMoisture ?? reading?.soil_moisture ?? null;
+  return reading?.soilMoisture ?? reading?.soil_moisture
+    ?? (isSynthetic(reading) ? null : approximateSoilPercent(reading?.soilStatus, reading?.soilRaw));
 }
 
 /** Evenly samples long histories so the phone draws at most `maxPoints` points. */
@@ -194,7 +196,7 @@ export function seriesFromBuckets(buckets: IotTelemetryBucket[], bucketSeconds: 
       point.measuredCount += bucket.count;
       point.temperature = bucket.temperature;
       point.airHumidity = bucket.humidity;
-      point.soilMoisture = bucket.soilMoisture;
+      point.soilMoisture = bucket.soilMoisture ?? approximateSoilPercent("UNCALIBRATED", bucket.soilRaw);
     }
     byStart.set(bucket.bucketStart, point);
   }

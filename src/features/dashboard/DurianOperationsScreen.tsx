@@ -49,6 +49,7 @@ import type { DiagnosisHistoryEntry } from "@/src/features/diagnosis/types";
 import { notificationClient } from "@/src/features/notification/notificationApi";
 import type { NotificationItem } from "@/src/features/notification/types";
 import { iotApi } from "@/src/features/iot/iotApi";
+import { soilMoistureOf } from "@/src/features/iot/sensorSeries";
 import type { IotDevice } from "@/src/features/iot/types";
 import { useDurianSafeNavigation } from "@/src/navigation/useDurianSafeNavigation";
 import { useSession } from "@/src/session/SessionContext";
@@ -506,10 +507,10 @@ function IotSummary({
   const safeDevices = normalizeListResponse(devices);
   const device = safeDevices.find((item) => item.latestTelemetry) ?? safeDevices[0];
   const telemetry = device?.latestTelemetry ?? null;
-  const measuredSoil = telemetry?.soilMoisture ?? telemetry?.soil_moisture ?? null;
+  const measuredSoil = soilMoistureOf(telemetry);
   const soilText = measuredSoil !== null
     ? ` • Đất ${formatTelemetryMetric(measuredSoil, "%")}`
-    : device?.estimatedSoilMoisture ? ` • Đất ${formatTelemetryMetric(device.estimatedSoilMoisture.value, "%")} (ổn định)` : "";
+    : device?.estimatedSoilMoisture ? ` • Đất ${formatTelemetryMetric(device.estimatedSoilMoisture.value, "%")} (mô phỏng)` : "";
   if (error) {
     return (
       <View style={styles.unavailableCard}>
