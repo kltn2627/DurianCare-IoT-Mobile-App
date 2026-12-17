@@ -398,6 +398,7 @@ export type CreateUserRecordedAgriculturalInputRequest = {
   category?: InputCategory;
   manufacturer?: string;
   ocrConfidence?: number;
+  preHarvestIntervalDays?: number;
   productName: string;
   registrationNumber?: string;
   source: MaterialRecordSource;

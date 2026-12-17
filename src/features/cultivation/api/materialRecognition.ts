@@ -24,6 +24,7 @@ export type RecognitionReviewDraft = {
   activeIngredients: Array<{ name: string; concentration: string; concentrationUnit: string }>;
   manufacturer: string;
   ocrConfidence?: number;
+  preHarvestIntervalDays: string;
   registrationNumber: string;
   rawText: string;
 };
@@ -40,6 +41,7 @@ export function createRecognitionReviewDraft(result: MaterialRecognitionResult):
     })),
     manufacturer: result.manufacturer ?? "",
     ...(Number.isFinite(result.confidence) ? { ocrConfidence: result.confidence } : {}),
+    preHarvestIntervalDays: "",
     registrationNumber: result.registrationNumber ?? "",
     rawText: result.rawText ?? "",
   };
@@ -64,10 +66,24 @@ export const resolveVerifiedMaterial = resolveExistingMaterial;
 
 function categoryFromRecognition(value: string): InputCategory {
   const normalized = value.trim().toLocaleUpperCase("vi");
-  if (normalized === "PESTICIDE" || normalized.includes("THUỐC BVTV")) return "CHEMICAL_PESTICIDE";
-  if (normalized === "FERTILIZER" || normalized.includes("PHÂN BÓN")) return "CHEMICAL_FERTILIZER";
   if (normalized === "BIOLOGICAL" || normalized.includes("SINH HỌC")) return "BIOLOGICAL_CONTROL";
+  if (normalized === "PESTICIDE" || normalized.includes("THUỐC")) return "CHEMICAL_PESTICIDE";
+  if (normalized.includes("HỮU CƠ")) return "ORGANIC_FERTILIZER";
+  if (normalized === "FERTILIZER" || normalized.includes("PHÂN")) return "CHEMICAL_FERTILIZER";
   return "OTHER";
+}
+
+/** Whole days from 0 to 730 (the server's limit), otherwise undefined. */
+export function parsePreHarvestDays(value: string): number | undefined {
+  const text = value.trim();
+  return /^\d{1,3}$/.test(text) && Number(text) <= 730 ? Number(text) : undefined;
+}
+
+/** Without the waiting period a chemical record blocks the harvest check later, so it is asked for up front. */
+export function preHarvestDaysError(draft: RecognitionReviewDraft): string {
+  if (parsePreHarvestDays(draft.preHarvestIntervalDays) !== undefined) return "";
+  if (draft.preHarvestIntervalDays.trim()) return "Số ngày cách ly phải là số nguyên từ 0 đến 730.";
+  return categoryFromRecognition(draft.category) === "CHEMICAL_PESTICIDE" ? "Thuốc hóa học cần số ngày cách ly ghi trên nhãn." : "";
 }
 
 export function userRecordedMaterialRequest(
@@ -78,6 +94,7 @@ export function userRecordedMaterialRequest(
     productName: draft.productName.trim(),
     category: categoryFromRecognition(draft.category),
     manufacturer: draft.manufacturer.trim() || undefined,
+    preHarvestIntervalDays: parsePreHarvestDays(draft.preHarvestIntervalDays),
     registrationNumber: draft.registrationNumber.trim() || undefined,
     activeIngredients: draft.activeIngredients.filter((item) => item.name.trim()).map((item) => {
       const concentration = Number(item.concentration);
