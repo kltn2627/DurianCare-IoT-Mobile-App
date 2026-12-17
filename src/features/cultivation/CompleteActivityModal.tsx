@@ -10,7 +10,7 @@ import { activityTypeLabels } from "./api/cultivationLabels";
 import { addSelectedMaterial, buildCompletionPayload, canRecordUsage, requiresRecordedInput, type CompletionDraft } from "./api/activityCompletion";
 import type { RecentMaterial } from "./api/historyRecords";
 import { materialRecognitionError, recognizeMaterialLabel } from "./api/materialRecognitionApi";
-import { createRecognitionReviewDraft, resolveExistingMaterial, userRecordedMaterialRequest, type MaterialSelectionSource, type RecognitionReviewDraft } from "./api/materialRecognition";
+import { createRecognitionReviewDraft, resolveExistingMaterial, preHarvestDaysError, userRecordedMaterialRequest, type MaterialSelectionSource, type RecognitionReviewDraft } from "./api/materialRecognition";
 import { materialCodeFromScan, selectWithOptionalCodeMapping, type ScannedMaterialCode } from "./api/materialCode";
 import { resolveMaterialCode, saveMaterialCodeMapping } from "./api/materialCodeApi";
 import { durianTheme } from "@/src/theme/durianTheme";
@@ -178,6 +178,11 @@ export function CompleteActivityModal({ activity, actorId, actorName, recentMate
       selectMaterial(matched, "OCR");
       return;
     }
+    const waitingPeriodError = preHarvestDaysError(recognitionDraft);
+    if (waitingPeriodError) {
+      setRecognitionError(waitingPeriodError);
+      return;
+    }
     try {
       setSubmitting(true);
       const created = await createUserRecordedAgriculturalInput(userRecordedMaterialRequest(recognitionDraft, recognitionSource));
@@ -272,6 +277,7 @@ export function CompleteActivityModal({ activity, actorId, actorName, recentMate
         </View>)}
         <Pressable onPress={() => setRecognitionDraft((current) => ({ ...current, activeIngredients: [...current.activeIngredients, { name: "", concentration: "", concentrationUnit: "" }] }))} style={styles.choice}><Text style={styles.link}>+ Thêm hoạt chất</Text></Pressable>
         {field("Nhà sản xuất (nếu có)", recognitionDraft.manufacturer, (manufacturer) => setRecognitionDraft((current) => ({ ...current, manufacturer })))}
+        {field("Số ngày cách ly (bắt buộc với thuốc hóa học)", recognitionDraft.preHarvestIntervalDays, (preHarvestIntervalDays) => setRecognitionDraft((current) => ({ ...current, preHarvestIntervalDays })), true)}
         {field("Số đăng ký (nếu có)", recognitionDraft.registrationNumber, (registrationNumber) => setRecognitionDraft((current) => ({ ...current, registrationNumber })))}
         {recognitionError ? <Text style={styles.error}>{recognitionError}</Text> : null}
         <Pressable disabled={submitting || catalogLoading} onPress={() => void confirmRecognition()} style={[styles.submit, (submitting || catalogLoading) && styles.disabled]}><Text style={styles.submitText}>{submitting ? "Đang lưu vật tư..." : "Dùng vật tư này"}</Text></Pressable>

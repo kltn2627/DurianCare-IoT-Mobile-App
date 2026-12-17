@@ -1,3 +1,4 @@
+import { parsePreHarvestDays } from "./api/materialRecognition";
 import {
   AlertCircle,
   CalendarCheck,
@@ -44,6 +45,7 @@ import {
   createOwnedFarm,
   createCultivationPlan,
   getCareHistory,
+  createUserRecordedAgriculturalInput,
   listAgriculturalInputs,
   listAuthorizedFarms,
   listCultivationActivities,
@@ -120,11 +122,15 @@ type CareData = {
 
 type ActivityDraft = {
   activityType: ActivityType;
+  biologicalControlReason: string;
   description: string;
   planId: string;
   scheduledEndAt: string;
   scheduledStartAt: string;
+  newInputName: string;
+  newInputPhi: string;
   selectedInputIds: string[];
+  targetPestOrDisease: string;
   title: string;
 };
 
@@ -148,11 +154,15 @@ const emptyData: CareData = { activities: [], authorizedFarms: [], inputs: [], o
 const emptyCareHistory: CareHistoryResponse = { activities: [], executions: [], inputUsages: [] };
 const defaultActivityDraft: ActivityDraft = {
   activityType: "IRRIGATION",
+  biologicalControlReason: "",
   description: "",
+  newInputName: "",
+  newInputPhi: "",
   planId: "",
   scheduledEndAt: "",
   scheduledStartAt: "",
   selectedInputIds: [],
+  targetPestOrDisease: "",
   title: "",
 };
 const defaultPlanDraft: PlanDraft = {
@@ -278,7 +288,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
           role === "FARMER" ? Promise.resolve([]) : listAuthorizedFarms(),
           listCultivationPlans(),
           listCultivationActivities(),
-          listAgriculturalInputs({ status: "VERIFIED" }),
+          listAgriculturalInputs({ includeUserRecorded: true }),
         ]);
         if (plans.status === "rejected") throw plans.reason;
         if (activities.status === "rejected") throw activities.reason;
@@ -500,11 +510,31 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
       Alert.alert("Chưa đủ thông tin", "Vui lòng chọn kế hoạch, nhập tên công việc và thời gian bắt đầu.");
       return;
     }
+    if (scheduledEndAt && scheduledEndAt < scheduledStartAt) {
+      Alert.alert("Thời gian chưa đúng", "Thời gian hoàn thành phải sau thời gian bắt đầu.");
+      return;
+    }
+    const isChemical = activityDraft.activityType === "CHEMICAL_TREATMENT";
+    const newInputName = isChemical ? activityDraft.newInputName.trim() : "";
+    if (isChemical && (!activityDraft.targetPestOrDisease.trim() || !activityDraft.biologicalControlReason.trim()
+      || (!activityDraft.selectedInputIds.length && !newInputName))) {
+      Alert.alert("Chưa đủ thông tin", "Phun hóa chất cần có thuốc, vấn đề cần xử lý và biện pháp sinh học đã thử.");
+      return;
+    }
+    const newInputPhi = parsePreHarvestDays(activityDraft.newInputPhi);
+    if (newInputName && newInputPhi === undefined) {
+      Alert.alert("Thiếu số ngày cách ly", "Nhập số ngày cách ly ghi trên nhãn thuốc (từ 0 đến 730).");
+      return;
+    }
     setSubmitting(true);
     try {
+      const recorded = newInputName
+        ? await createUserRecordedAgriculturalInput({ activeIngredients: [], category: "CHEMICAL_PESTICIDE", preHarvestIntervalDays: newInputPhi, productName: newInputName, source: "MANUAL" })
+        : null;
       await createCultivationActivity({
         activityType: activityDraft.activityType,
-        agriculturalInputIds: activityDraft.selectedInputIds,
+        agriculturalInputIds: recorded && !activityDraft.selectedInputIds.includes(recorded.id) ? [...activityDraft.selectedInputIds, recorded.id] : activityDraft.selectedInputIds,
+        biologicalControlReason: isChemical ? activityDraft.biologicalControlReason.trim() : undefined,
         approvalRequired: activityDraft.activityType === "CHEMICAL_TREATMENT",
         approvalUserId: activityDraft.activityType === "CHEMICAL_TREATMENT" ? actorId : undefined,
         assignedUserIds: actorId ? [actorId] : [],
@@ -516,7 +546,7 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
         priority: "NORMAL",
         scheduledEndAt: scheduledEndAt ?? null,
         scheduledStartAt,
-        targetPestOrDisease: activityDraft.activityType === "CHEMICAL_TREATMENT" ? activityDraft.title.trim() : undefined,
+        targetPestOrDisease: isChemical ? activityDraft.targetPestOrDisease.trim() : undefined,
         title: activityDraft.title.trim(),
       });
       setShowActivityForm(false);
@@ -562,6 +592,10 @@ export function DurianCultivationCalendarScreen({ entryPoint = "calendar" }: { e
     const scheduledEndAt = localDateTimeToInstant(draft.scheduledEndAt);
     if (!scheduledStartAt || !draft.title.trim()) {
       Alert.alert("Chưa đủ thông tin", "Tên công việc và thời gian bắt đầu là bắt buộc.");
+      return;
+    }
+    if (scheduledEndAt && scheduledEndAt < scheduledStartAt) {
+      Alert.alert("Thời gian chưa đúng", "Thời gian hoàn thành phải sau thời gian bắt đầu.");
       return;
     }
     setSubmitting(true);
@@ -872,7 +906,7 @@ function ActivityDetailModal({ activity, canExecute, inputs, onApprove, onClose,
   useEffect(() => {
     if (!activity) return;
     setEditing(false);
-    setDraft({ activityType: activity.activityType, description: activity.description ?? "", planId: activity.cultivationPlanId, scheduledEndAt: instantToLocalInputValue(activity.scheduledEndAt), scheduledStartAt: instantToLocalInputValue(activity.scheduledStartAt), selectedInputIds: [], title: activity.title });
+    setDraft({ ...defaultActivityDraft, activityType: activity.activityType, description: activity.description ?? "", planId: activity.cultivationPlanId, scheduledEndAt: instantToLocalInputValue(activity.scheduledEndAt), scheduledStartAt: instantToLocalInputValue(activity.scheduledStartAt), selectedInputIds: [], title: activity.title });
   }, [activity]);
   if (!activity) return null;
   const status = getActivityEffectiveStatus(activity);
@@ -895,7 +929,7 @@ function FarmSetupModal({ draft, farms, onChange, onClose, onSubmit, selection, 
 }
 
 function ActivityFormModal({ draft, inputs, onChange, onClose, onSubmit, plans, submitting, visible }: { draft: ActivityDraft; inputs: AgriculturalInput[]; onChange: (draft: ActivityDraft) => void; onClose: () => void; onSubmit: () => void; plans: CultivationPlan[]; submitting: boolean; visible: boolean }) {
-  return <Modal animationType="slide" onRequestClose={onClose} visible={visible}><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>Tạo công việc</Text><View style={styles.modalIconButton} /></View><ScrollView contentContainerStyle={styles.modalContent}>{!plans.length ? <EmptyState text="Chưa có kế hoạch mùa vụ thật trong ngữ cảnh đang chọn, nên chưa thể tạo công việc." /> : <View style={styles.formCard}><SelectorRow emptyText="Chưa có kế hoạch." label="Kế hoạch" onChange={(planId) => onChange({ ...draft, planId })} options={plans.map((plan) => ({ id: plan.id, label: plan.name }))} selectedId={draft.planId} /><SelectorRow emptyText="Không có loại công việc." label="Loại công việc" onChange={(activityType) => onChange({ ...draft, activityType: activityType as ActivityType })} options={activityTypes.map((type) => ({ id: type, label: activityTypeLabels[type] }))} selectedId={draft.activityType} /><FormInput label="Tên công việc" onChangeText={(title) => onChange({ ...draft, title })} value={draft.title} /><FormInput label="Mô tả" multiline onChangeText={(description) => onChange({ ...draft, description })} value={draft.description} /><FormInput label="Bắt đầu (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledStartAt) => onChange({ ...draft, scheduledStartAt })} placeholder="2026-08-12T07:30" value={draft.scheduledStartAt} /><FormInput label="Kết thúc (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledEndAt) => onChange({ ...draft, scheduledEndAt })} placeholder="2026-08-12T09:00" value={draft.scheduledEndAt} />{draft.activityType === "CHEMICAL_TREATMENT" ? <SelectorRow emptyText="Chưa tải được vật tư đã xác minh." label="Vật tư hóa chất" onChange={(inputId) => onChange({ ...draft, selectedInputIds: draft.selectedInputIds.includes(inputId) ? draft.selectedInputIds.filter((id) => id !== inputId) : [...draft.selectedInputIds, inputId] })} options={inputs.map((input) => ({ id: input.id, label: input.productName }))} selectedId={draft.selectedInputIds[0] ?? ""} /> : null}<Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Plus color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Tạo công việc</Text></Pressable></View>}</ScrollView></SafeAreaView></Modal>;
+  return <Modal animationType="slide" onRequestClose={onClose} visible={visible}><SafeAreaView style={styles.modalSafeArea}><View style={styles.modalHeader}><Pressable onPress={onClose} style={styles.modalIconButton}><X color={durianTheme.colors.ink} size={20} /></Pressable><Text style={styles.modalTitle}>Tạo công việc</Text><View style={styles.modalIconButton} /></View><ScrollView contentContainerStyle={styles.modalContent}>{!plans.length ? <EmptyState text="Chưa có kế hoạch mùa vụ thật trong ngữ cảnh đang chọn, nên chưa thể tạo công việc." /> : <View style={styles.formCard}><SelectorRow emptyText="Chưa có kế hoạch." label="Kế hoạch" onChange={(planId) => onChange({ ...draft, planId })} options={plans.map((plan) => ({ id: plan.id, label: plan.name }))} selectedId={draft.planId} /><SelectorRow emptyText="Không có loại công việc." label="Loại công việc" onChange={(activityType) => onChange({ ...draft, activityType: activityType as ActivityType })} options={activityTypes.map((type) => ({ id: type, label: activityTypeLabels[type] }))} selectedId={draft.activityType} /><FormInput label="Tên công việc" onChangeText={(title) => onChange({ ...draft, title })} value={draft.title} /><FormInput label="Mô tả" multiline onChangeText={(description) => onChange({ ...draft, description })} value={draft.description} /><FormInput label="Bắt đầu (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledStartAt) => onChange({ ...draft, scheduledStartAt })} placeholder="2026-08-12T07:30" value={draft.scheduledStartAt} /><FormInput label="Kết thúc (YYYY-MM-DDTHH:mm)" onChangeText={(scheduledEndAt) => onChange({ ...draft, scheduledEndAt })} placeholder="2026-08-12T09:00" value={draft.scheduledEndAt} />{draft.activityType === "CHEMICAL_TREATMENT" ? <><SelectorRow emptyText="Chưa có thuốc trong danh sách. Nhập tên thuốc ở ô bên dưới." label="Vật tư hóa chất" onChange={(inputId) => onChange({ ...draft, selectedInputIds: draft.selectedInputIds.includes(inputId) ? draft.selectedInputIds.filter((id) => id !== inputId) : [...draft.selectedInputIds, inputId] })} options={inputs.map((input) => ({ id: input.id, label: input.productName }))} selectedId={draft.selectedInputIds[0] ?? ""} /><FormInput label="Thuốc mới (nếu chưa có trong danh sách)" onChangeText={(newInputName) => onChange({ ...draft, newInputName })} value={draft.newInputName} />{draft.newInputName.trim() ? <FormInput label="Số ngày cách ly ghi trên nhãn" onChangeText={(newInputPhi) => onChange({ ...draft, newInputPhi })} placeholder="14" value={draft.newInputPhi} /> : null}<FormInput label="Vấn đề cần xử lý" onChangeText={(targetPestOrDisease) => onChange({ ...draft, targetPestOrDisease })} value={draft.targetPestOrDisease} /><FormInput label="Biện pháp sinh học đã thử" multiline onChangeText={(biologicalControlReason) => onChange({ ...draft, biologicalControlReason })} value={draft.biologicalControlReason} /></> : null}<Pressable disabled={submitting} onPress={onSubmit} style={styles.fullButton}>{submitting ? <ActivityIndicator color={durianTheme.colors.white} /> : <Plus color={durianTheme.colors.white} size={18} />}<Text style={styles.fullButtonText}>Tạo công việc</Text></Pressable></View>}</ScrollView></SafeAreaView></Modal>;
 }
 
 function PlanFormModal({ draft, onChange, onClose, onSubmit, selection, submitting, visible }: { draft: PlanDraft; onChange: (draft: PlanDraft) => void; onClose: () => void; onSubmit: () => void; selection: CareFoundationSelection; submitting: boolean; visible: boolean }) {

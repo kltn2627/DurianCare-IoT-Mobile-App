@@ -9,7 +9,7 @@ const catalog = [
 
 test("incomplete OCR result remains editable", () => {
   assert.deepEqual(createRecognitionReviewDraft({}), {
-    productName: "", category: "", activeIngredients: [], manufacturer: "", registrationNumber: "", rawText: "",
+    productName: "", category: "", activeIngredients: [], manufacturer: "", preHarvestIntervalDays: "", registrationNumber: "", rawText: "",
   });
   assert.equal(createRecognitionReviewDraft({ activeIngredients: [{ name: "Metalaxyl-M", concentration: 4, concentrationUnit: "%" }] }).activeIngredients[0].concentration, "4");
 });
@@ -35,4 +35,15 @@ test("an OCR product without a catalog match becomes a user-recorded request", (
   assert.equal(request.source, "OCR");
   assert.equal(request.category, "CHEMICAL_PESTICIDE");
   assert.equal(request.activeIngredients[0].concentration, 4);
+});
+
+test("a chemical needs a valid waiting period before it is saved", async () => {
+  const { createRecognitionReviewDraft: review, preHarvestDaysError, userRecordedMaterialRequest: toRequest } = await import("./materialRecognition.ts");
+  const draft = { ...review({ productName: "Thuốc A", category: "PESTICIDE" }) };
+  assert.match(preHarvestDaysError(draft), /ngày cách ly/);
+  assert.match(preHarvestDaysError({ ...draft, preHarvestIntervalDays: "731" }), /730/);
+  assert.equal(preHarvestDaysError({ ...draft, preHarvestIntervalDays: "14" }), "");
+  assert.equal(toRequest({ ...draft, preHarvestIntervalDays: "14" }, "MANUAL").preHarvestIntervalDays, 14);
+  assert.equal(preHarvestDaysError({ ...draft, category: "Phân hữu cơ" }), "");
+  assert.equal(toRequest({ ...draft, category: "Phân hữu cơ" }, "MANUAL").category, "ORGANIC_FERTILIZER");
 });
